@@ -105,6 +105,20 @@ export {
   type ApiPayload,
 } from './api-coverage/capture';
 
+/**
+ * Feature flag evaluation capture (plans/feature-flag-coverage.md, Task 4). On by default for web tests;
+ * `TESTCHIMP_DISABLE_FLAG_CAPTURE=1` turns it off. `testchimp.flags.force(...)` pins a flag arm for the
+ * current test (FORCED source).
+ */
+export {
+  FLAG_CAPTURE_ATTACHMENT_NAME,
+  attachFlagCapture,
+  isFlagCaptureEnabled,
+  testchimp,
+  type FlagEvaluationRecord,
+  type FlagSource,
+} from './feature-flags/capture';
+
 // Default export for Playwright reporter configuration
 import { TestChimpReporter } from './testchimp-reporter';
 export default TestChimpReporter;

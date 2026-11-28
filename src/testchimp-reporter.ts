@@ -50,6 +50,7 @@ import {
   parseApiCoverageAttachment,
   type ApiOperationInteraction,
 } from './api-coverage/capture';
+import { FLAG_CAPTURE_ATTACHMENT_NAME, parseFlagAttachment } from './feature-flags/capture';
 import {
   collectSuiteCandidates,
   findPlansRoot,
@@ -619,24 +620,78 @@ export class TestChimpReporter implements Reporter {
         testMode: interaction.testMode ?? ApiOperationTestMode.AUTOMATION,
         retryCount: result.retry,
       }));
-      const paths = derivePaths(test, this.testsFolder, this.config.rootDir, false);
-      const locator = locatorFromDerived(paths);
-      const branchIdRaw = getEnvVar('TESTCHIMP_BRANCH_ID', '');
-      const parsedBranchId = branchIdRaw ? Number.parseInt(branchIdRaw, 10) : undefined;
-      await this.apiClient.ingestApiOperationInteractions(enriched, {
-        testLocator: {
-          folderPath: Array.isArray(locator.folderPath) ? locator.folderPath : [],
-          fileName: locator.fileName || '',
-          testSuite: Array.isArray(locator.testSuite) ? locator.testSuite : [],
-          testName: locator.testName || '',
-        },
-        batchInvocationId: this.batchInvocationId || undefined,
-        branchName: getBranchName() || undefined,
-        branchId: parsedBranchId !== undefined && !Number.isNaN(parsedBranchId) ? parsedBranchId : undefined,
-      });
+      await this.apiClient.ingestApiOperationInteractions(enriched, this.ingestIdentityContext(test));
     } catch (err) {
       console.error('[TestChimp] Failed to ingest API operation interactions (non-fatal):', err);
     }
+  }
+
+  /**
+   * Identity shared by every test-side ingest (API operation interactions and feature flag evaluations):
+   * the test locator, the suite batch id, and the branch.
+   */
+  private ingestIdentityContext(test: TestCase): {
+    testLocator: { folderPath: string[]; fileName: string; testSuite: string[]; testName: string };
+    batchInvocationId?: string;
+    branchName?: string;
+    branchId?: number;
+  } {
+    const paths = derivePaths(test, this.testsFolder, this.config.rootDir, false);
+    const locator = locatorFromDerived(paths);
+    const branchIdRaw = getEnvVar('TESTCHIMP_BRANCH_ID', '');
+    const parsedBranchId = branchIdRaw ? Number.parseInt(branchIdRaw, 10) : undefined;
+    return {
+      testLocator: {
+        folderPath: Array.isArray(locator.folderPath) ? locator.folderPath : [],
+        fileName: locator.fileName || '',
+        testSuite: Array.isArray(locator.testSuite) ? locator.testSuite : [],
+        testName: locator.testName || '',
+      },
+      batchInvocationId: this.batchInvocationId || undefined,
+      branchName: getBranchName() || undefined,
+      branchId: parsedBranchId !== undefined && !Number.isNaN(parsedBranchId) ? parsedBranchId : undefined,
+    };
+  }
+
+  /**
+   * Feature flag evaluations attached by the fixture (see `feature-flags/capture.ts`). Same identity as API
+   * capture. Best-effort: never throws, and makes no call when nothing was attached.
+   */
+  private async ingestFeatureFlagsIfPresent(
+    test: TestCase,
+    result: TestResult,
+    ids: { executionId?: string }
+  ): Promise<void> {
+    if (!this.apiClient) return;
+    const attachment = result.attachments.find((a) => a.name === FLAG_CAPTURE_ATTACHMENT_NAME);
+    if (!attachment) return;
+    try {
+      let raw: Buffer | string | undefined = attachment.body;
+      if (!raw && attachment.path) {
+        raw = fs.readFileSync(attachment.path);
+      }
+      if (!raw) return;
+      const records = parseFlagAttachment(raw);
+      if (records.length === 0) return;
+      const evaluations = records.map((record) => ({
+        ...record,
+        executionId: ids.executionId,
+        environment: this.options.environment,
+      }));
+      await this.apiClient.ingestFeatureFlagEvaluations(evaluations, this.ingestIdentityContext(test));
+    } catch (err) {
+      console.error('[TestChimp] Failed to ingest feature flag evaluations (non-fatal):', err);
+    }
+  }
+
+  /** Test-side captures that share one identity: API operation interactions, then feature flag evaluations. */
+  private async ingestTestSideCaptureIfPresent(
+    test: TestCase,
+    result: TestResult,
+    ids: { testId?: string; executionId?: string }
+  ): Promise<void> {
+    await this.ingestApiCoverageIfPresent(test, result, ids);
+    await this.ingestFeatureFlagsIfPresent(test, result, ids);
   }
 
   private async _onTestEndInner(test: TestCase, result: TestResult): Promise<void> {
@@ -671,7 +726,7 @@ export class TestChimpReporter implements Reporter {
           console.error(`[TestChimp] repair_test_end failed jobId=${jobId}:`, e);
         }
       }
-      await this.ingestApiCoverageIfPresent(test, result, {});
+      await this.ingestTestSideCaptureIfPresent(test, result, {});
       return;
     }
 
@@ -711,7 +766,7 @@ export class TestChimpReporter implements Reporter {
         }
       }
       // Coverage denorm requires testId; resolve from platform job manifest (not empty {}).
-      await this.ingestApiCoverageIfPresent(test, result, {
+      await this.ingestTestSideCaptureIfPresent(test, result, {
         testId: manifestHit?.testId,
         executionId: manifestHit?.jobId,
       });
@@ -776,7 +831,7 @@ export class TestChimpReporter implements Reporter {
           console.log(`[TestChimp] Auto-populated ${response.scenariosPopulated} scenario(s)`);
         }
       }
-      await this.ingestApiCoverageIfPresent(test, result, {
+      await this.ingestTestSideCaptureIfPresent(test, result, {
         testId: response.testId,
         executionId: response.jobId,
       });
@@ -786,7 +841,7 @@ export class TestChimpReporter implements Reporter {
         error
       );
       // Best-effort: still forward coverage even when the smarttest execution report failed to ingest.
-      await this.ingestApiCoverageIfPresent(test, result, {});
+      await this.ingestTestSideCaptureIfPresent(test, result, {});
     }
 
     // Cleanup (ExploreChimp journey_execution_end is invoked from onTestEnd finally).

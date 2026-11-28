@@ -10,6 +10,13 @@ import {
 } from './types';
 import { getEnvVar } from './utils';
 import type { ApiOperationInteraction } from './api-coverage/capture';
+import type { FlagEvaluationRecord } from './feature-flags/capture';
+
+/** One aggregated flag arm for `POST /api/ingest_feature_flag_evaluations`. */
+export type FeatureFlagEvaluationIngestItem = FlagEvaluationRecord & {
+  executionId?: string;
+  environment?: string;
+};
 
 /** Default cap for most JSON API calls (ms). Override with TESTCHIMP_REQUEST_TIMEOUT_MS. */
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
@@ -82,6 +89,8 @@ export class TestChimpApiClient {
   private readonly requestTimeoutMs: number;
   /** Upper bound for large bodies or server-heavy handlers (test_end, ingest, journey_execution_end). */
   private readonly longRequestTimeoutMs: number;
+  /** Set after the first failed feature flag ingest, so the run warns once. */
+  private flagIngestWarned = false;
 
   constructor(apiUrl: string, apiKey: string, projectId: string, verbose: boolean = false) {
     this.apiKey = apiKey;
@@ -275,6 +284,49 @@ export class TestChimpApiClient {
         console.error(`[TestChimp] ingest_api_operation_interactions error (${status}): ${message}`);
       } else {
         console.error('[TestChimp] ingest_api_operation_interactions failed:', error);
+      }
+    }
+  }
+
+  /**
+   * Feature flag evaluations observed during a test (plans/feature-flag-coverage.md, Task 4). Same identity
+   * context as API operation interactions. Best-effort: never throws, and warns once per run.
+   */
+  async ingestFeatureFlagEvaluations(
+    evaluations: FeatureFlagEvaluationIngestItem[],
+    context?: {
+      testLocator?: {
+        folderPath: string[];
+        fileName: string;
+        testSuite: string[];
+        testName: string;
+      };
+      batchInvocationId?: string;
+      branchName?: string;
+      branchId?: number;
+    }
+  ): Promise<void> {
+    if (!evaluations.length) return;
+    try {
+      await this.client.post(
+        '/api/ingest_feature_flag_evaluations',
+        { evaluations, ...context },
+        { timeout: this.longRequestTimeoutMs }
+      );
+      if (this.verbose) {
+        console.log(`[TestChimp] Ingested ${evaluations.length} feature flag evaluation(s)`);
+      }
+    } catch (error) {
+      if (this.flagIngestWarned) return;
+      this.flagIngestWarned = true;
+      if (error instanceof AxiosError) {
+        const status = error.response?.status;
+        const message = error.response?.data?.message || error.message;
+        console.warn(
+          `[TestChimp] ingest_feature_flag_evaluations skipped (${status ?? 'error'}): ${message}. Tests continue.`
+        );
+      } else {
+        console.warn('[TestChimp] ingest_feature_flag_evaluations failed. Tests continue.', error);
       }
     }
   }

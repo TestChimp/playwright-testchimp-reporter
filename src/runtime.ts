@@ -30,6 +30,15 @@ import {
   isApiCoverageEnabled,
 } from './api-coverage/capture';
 import {
+  attachFlagCapture,
+  attachFlagCapturePage,
+  FlagEvaluationRecorder,
+  flushFlagCapture,
+  isFlagCaptureEnabled,
+  setActiveFlagRecorder,
+  wrapApiRequestContext,
+} from './feature-flags/capture';
+import {
   maybeSkipForSmartSmoke,
   type TestchimpSmartSmokeUseOptions,
 } from './smart-smoke';
@@ -114,6 +123,61 @@ function extendWebTrueCoveragePage(test: any): any {
           console.warn(`[TestChimp] Failed to attach API coverage interactions (non-fatal): ${msg}`);
         }
       }
+    },
+  });
+}
+
+/**
+ * Feature flag evaluation capture for web tests (plans/feature-flag-coverage.md, Task 4). On by default.
+ * `TESTCHIMP_DISABLE_FLAG_CAPTURE=1` turns it off. The auto fixture owns one recorder per test and flushes
+ * it last, after the page and request fixtures have finished.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function extendWebFlagCapture(test: any): any {
+  return test.extend({
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    _testchimpFlagRecorder: [
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      async ({}: any, use: any, testInfo: any) => {
+        const enabled = isFlagCaptureEnabled();
+        const recorder = new FlagEvaluationRecorder(enabled, testInfo.retry ?? 0);
+        if (enabled) setActiveFlagRecorder(recorder);
+        try {
+          await use(recorder);
+        } finally {
+          setActiveFlagRecorder(null);
+          if (enabled) {
+            try {
+              await flushFlagCapture(recorder, testInfo);
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              // eslint-disable-next-line no-console
+              console.warn(`[TestChimp] Failed to attach feature flag evaluations (non-fatal): ${msg}`);
+            }
+          }
+        }
+      },
+      { auto: true },
+    ],
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    page: async ({ page, _testchimpFlagRecorder }: { page: any; _testchimpFlagRecorder: FlagEvaluationRecorder }, use: any) => {
+      if (_testchimpFlagRecorder.enabled) {
+        try {
+          await attachFlagCapture(page.context(), _testchimpFlagRecorder);
+          attachFlagCapturePage(page, _testchimpFlagRecorder);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          // eslint-disable-next-line no-console
+          console.warn(`[TestChimp] Failed to attach feature flag capture (non-fatal): ${msg}`);
+        }
+      }
+      await use(page);
+    },
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    request: async ({ request, _testchimpFlagRecorder }: { request: any; _testchimpFlagRecorder: FlagEvaluationRecorder }, use: any) => {
+      await use(
+        _testchimpFlagRecorder.enabled ? wrapApiRequestContext(request, _testchimpFlagRecorder) : request
+      );
     },
   });
 }
@@ -220,6 +284,7 @@ export function installTrueCoverage(test: any, options: InstallTestChimpOptions 
   }
   if (uiFixture === 'page') {
     chain = extendWebTrueCoveragePage(chain);
+    chain = extendWebFlagCapture(chain);
   }
 
   const withMark = addMarkScreenStateFixture(chain, uiFixture);

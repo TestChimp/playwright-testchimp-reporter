@@ -27,7 +27,9 @@ test('installTestChimp(page) injects CI on page fixture', async () => {
   let pageFixture;
   const fakeTest = {
     extend(fixtures) {
-      if (fixtures.page) pageFixture = fixtures.page;
+      // The first `page` override is the CI injection under test. Later overrides (flag capture) take a
+      // recorder fixture that this harness does not provide.
+      if (fixtures.page && !pageFixture) pageFixture = fixtures.page;
       return fakeTest;
     },
     afterEach() {

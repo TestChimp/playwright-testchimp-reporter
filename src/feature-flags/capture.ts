@@ -296,8 +296,9 @@ export function buildFlagInitScript(): string {
 }
 
 /**
- * Browser `Response` has `headerValue(name)`. `APIResponse` (the `request` fixture) only has `headers()`,
- * a synchronous map with lower-cased names. Both shapes are read here.
+ * Browser `Response` and `APIResponse` both have `headers()`, a synchronous map with lower-cased names. It is
+ * read first because it costs nothing: `headerValue(name)` on a browser response is a CDP round trip, and that
+ * ran on every response (about 45% overhead on a page-driven API loop). `headerValue` is only the fallback.
  */
 type ResponseLike = {
   headerValue?: (name: string) => Promise<string | null>;
@@ -305,8 +306,8 @@ type ResponseLike = {
 };
 
 async function readFlagHeader(response: ResponseLike): Promise<string | null> {
-  if (typeof response.headerValue === 'function') return response.headerValue(FLAG_HEADER);
   if (typeof response.headers === 'function') return response.headers()[FLAG_HEADER] ?? null;
+  if (typeof response.headerValue === 'function') return response.headerValue(FLAG_HEADER);
   return null;
 }
 

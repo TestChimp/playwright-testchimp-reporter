@@ -138,6 +138,27 @@ test('response echo header is recorded as BACKEND evaluations', async () => {
   assert.equal(entry.count, 1);
 });
 
+test('headers() is read first, so a browser response never pays for headerValue (CDP round trip)', async () => {
+  const { encodeFlagHeader, trackResponseHeader, FlagEvaluationRecorder } = capture();
+  const recorder = new FlagEvaluationRecorder(true, 0);
+  const { value } = encodeFlagHeader([{ flagKey: 'pref-flag', variantKey: 'on', providerId: 'posthog' }]);
+  let headerValueCalls = 0;
+  trackResponseHeader(recorder, {
+    headers: () => ({}),
+    headerValue: async () => {
+      headerValueCalls += 1;
+      return value;
+    },
+  });
+  await recorder.drain(1000);
+  assert.equal(headerValueCalls, 0);
+  assert.deepEqual(recorder.snapshot(), [], 'no header in headers() means nothing recorded');
+
+  trackResponseHeader(recorder, { headers: () => ({ 'x-testchimp-flags': value }), headerValue: async () => null });
+  await recorder.drain(1000);
+  assert.deepEqual(recorder.snapshot().map((r) => r.flagKey), ['pref-flag']);
+});
+
 test('an APIResponse without headerValue (request fixture) is read through headers()', async () => {
   const { encodeFlagHeader, trackResponseHeader, FlagEvaluationRecorder } = capture();
   const recorder = new FlagEvaluationRecorder(true, 0);

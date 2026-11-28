@@ -137,6 +137,24 @@ Mock classification is also best-effort:
 
 Classification never changes fulfill options or blocks a route. Project **Operations** config can further restrict which URLs are stored and whether payloads are retained.
 
+### Feature flag capture (Feature Flag Coverage)
+
+**On by default** for web tests that use the `installTestChimp` fixtures. It records which feature flag arms each test ran, so TestChimp can show the arms no test has exercised. Set **`TESTCHIMP_DISABLE_FLAG_CAPTURE=1`** to turn it off. Nothing is sent when a test recorded no flags.
+
+Each evaluation is recorded with a source:
+
+- **Frontend:** flags the page evaluates, reported by [`@testchimp/flags/web`](https://www.npmjs.com/package/@testchimp/flags) in your app. Without it in the app, the page reports nothing.
+- **Backend:** flags your server evaluated for a request the test made, read from the `x-testchimp-flags` response header that `@testchimp/flags/server` adds when `TESTCHIMP_FLAG_ECHO=1` is set on the server (test environments only).
+- **Forced:** arms the test pinned. Mocked LaunchDarkly, PostHog and Statsig bootstrap responses (`page.route` / `context.route` with `route.fulfill`) are detected automatically. If the test pins a flag another way (query string, cookie, local storage), say so explicitly:
+
+```ts
+import { testchimp } from '@testchimp/playwright';
+
+testchimp.flags.force('new-checkout', true, 'launchdarkly');
+```
+
+Variant values are stored as strings (`true`, `false`, the variation key, or compact JSON), cut at 128 characters. Setup for the app side, provider connection and the coverage view: [Feature Flag Coverage docs](https://testchimp.io/docs/coverage/feature-flag-coverage/intro/).
+
 ### 3. Run tests
 
 ```bash

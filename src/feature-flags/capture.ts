@@ -71,6 +71,9 @@ export function resolveFlagDrainTimeoutMs(): number {
   return Math.max(100, Math.min(10_000, n));
 }
 
+/** Longest variant key kept. The server and `@testchimp/flags` truncate at the same length. */
+export const MAX_VARIANT_LENGTH = 128;
+
 /**
  * Normalize a variant value to the string the coverage model stores. Booleans become "true"/"false",
  * objects become JSON. Returns undefined when the value is not representable.
@@ -169,6 +172,7 @@ export class FlagEvaluationRecorder {
   ): void {
     if (!this.enabled || !flagKey) return;
     const provider = providerId || DEFAULT_PROVIDER;
+    variantKey = variantKey.length > MAX_VARIANT_LENGTH ? variantKey.slice(0, MAX_VARIANT_LENGTH) : variantKey;
     const key = `${flagKey}\u0000${variantKey}\u0000${source}\u0000${provider}`;
     const current = this.aggregates.get(key);
     if (current) {

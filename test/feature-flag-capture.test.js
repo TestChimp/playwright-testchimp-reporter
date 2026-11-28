@@ -436,3 +436,14 @@ test('a disabled recorder records nothing and flushes nothing', async () => {
   await flushFlagCapture(recorder, { attach: async () => attached.push(1) });
   assert.equal(attached.length, 0);
 });
+
+test('long variant values are cut to the length the server and @testchimp/flags use', () => {
+  const { FlagEvaluationRecorder, MAX_VARIANT_LENGTH } = capture();
+  const recorder = new FlagEvaluationRecorder();
+  recorder.record('copy', 'x'.repeat(300), 'FORCED', 'statsig');
+  recorder.record('copy', 'x'.repeat(200), 'FORCED', 'statsig');
+  const [entry, ...rest] = recorder.snapshot();
+  assert.equal(rest.length, 0, 'both values share the truncated key');
+  assert.equal(entry.variantKey.length, MAX_VARIANT_LENGTH);
+  assert.equal(entry.count, 2);
+});

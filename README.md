@@ -29,7 +29,7 @@ The reporter plugin pipes AI-native step calls (`ai.act`, `ai.verify`, etc.) via
 - See which tests generated which events
 - Compare test coverage to production usage to drive better QA strategy.
 
-Read more about TestChimps' TrueCoverage feature [here](https://docs.testchimp.io/truecoverage/intro).
+Read more about TestChimps' TrueCoverage feature [here](https://testchimp.io/docs/coverage/real-user-behaviour/intro/).
 
 ---
 
@@ -250,7 +250,7 @@ Retries are tracked; with `reportOnlyFinalAttempt: true` only the last attempt i
 
 `@testchimp/playwright` is the bridge between **Playwright / Mobilewright CI** and TestChimp: execution reports for QA intelligence, **AI-native step** routing (`ai.act`, `ai.verify` via [ai-wright](https://github.com/testchimphq/ai-wright)), and **TrueCoverage** tagging so RUM events from tests align with production usage.
 
-Core docs: [TrueCoverage intro](https://docs.testchimp.io/truecoverage/intro) · [How TrueCoverage works](https://docs.testchimp.io/truecoverage/how-it-works) · [SmartTests intro](https://docs.testchimp.io/smart-tests/intro) · [Run SmartTests in CI](https://docs.testchimp.io/smart-tests/run-in-ci-playwright) · [Mobile testing](https://docs.testchimp.io/smart-tests/mobile-testing)
+Core docs: [TrueCoverage intro](https://testchimp.io/docs/coverage/real-user-behaviour/intro/) · [How TrueCoverage works](https://testchimp.io/docs/coverage/real-user-behaviour/how-it-works/) · [SmartTests intro](https://docs.testchimp.io/smart-tests/intro) · [Run SmartTests in CI](https://docs.testchimp.io/smart-tests/run-in-ci-playwright) · [Mobile testing](https://docs.testchimp.io/smart-tests/mobile-testing)
 
 ### Payments & billing (automate + tag RUM dimensions)
 

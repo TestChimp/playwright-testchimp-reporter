@@ -39,6 +39,12 @@ import {
   wrapApiRequestContext,
 } from './feature-flags/capture';
 import {
+  attachTraceTagsToContext,
+  prepareTraceTagging,
+  wrapRequestContextForTraceTags,
+  type TraceTagging,
+} from './trace-tagging/tags';
+import {
   maybeSkipForSmartSmoke,
   type TestchimpSmartSmokeUseOptions,
 } from './smart-smoke';
@@ -182,6 +188,51 @@ function extendWebFlagCapture(test: any): any {
   });
 }
 
+/**
+ * Adds the test attribution headers (`x-testchimp-execution-id`, `x-testchimp-test-id`) to requests that go to the
+ * origins in `TESTCHIMP_TRACE_TAG_ORIGINS`. Off unless `TESTCHIMP_ENABLE_TRACE_TAGGING=1`; when off, the fixtures
+ * return the original `page` and `request` objects.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function extendWebTraceTagging(test: any): any {
+  return test.extend({
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    _testchimpTraceTagging: [
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      async ({}: any, use: any, testInfo: any) => {
+        let tagging: TraceTagging | undefined;
+        try {
+          const projectRootDir = (testInfo.project as { rootDir?: string })?.rootDir ?? process.cwd();
+          tagging = prepareTraceTagging(testInfo, projectRootDir);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          // eslint-disable-next-line no-console
+          console.warn(`[TestChimp] Trace tagging setup failed (non-fatal): ${msg}`);
+        }
+        await use(tagging);
+      },
+      { auto: true },
+    ],
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    page: async ({ page, _testchimpTraceTagging }: { page: any; _testchimpTraceTagging: TraceTagging | undefined }, use: any) => {
+      if (_testchimpTraceTagging) {
+        try {
+          await attachTraceTagsToContext(page.context(), _testchimpTraceTagging);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          // eslint-disable-next-line no-console
+          console.warn(`[TestChimp] Failed to attach trace tagging (non-fatal): ${msg}`);
+        }
+      }
+      await use(page);
+    },
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    request: async ({ request, _testchimpTraceTagging }: { request: any; _testchimpTraceTagging: TraceTagging | undefined }, use: any) => {
+      await use(_testchimpTraceTagging ? wrapRequestContextForTraceTags(request, _testchimpTraceTagging) : request);
+    },
+  });
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function addMarkScreenStateFixture(test: any, uiFixture: FixtureKey): any {
   const buildMarkFn = (fixtureTarget: unknown): MarkScreenStateFixture => {
@@ -285,6 +336,7 @@ export function installTrueCoverage(test: any, options: InstallTestChimpOptions 
   if (uiFixture === 'page') {
     chain = extendWebTrueCoveragePage(chain);
     chain = extendWebFlagCapture(chain);
+    chain = extendWebTraceTagging(chain);
   }
 
   const withMark = addMarkScreenStateFixture(chain, uiFixture);

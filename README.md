@@ -155,6 +155,24 @@ testchimp.flags.force('new-checkout', true, 'launchdarkly');
 
 Variant values are stored as strings (`true`, `false`, the variation key, or compact JSON), cut at 128 characters. Setup for the app side, provider connection and the coverage view: [Feature Flag Coverage docs](https://testchimp.io/docs/coverage/feature-flag-coverage/intro/).
 
+### Test attribution headers (Trace coverage)
+
+**Off by default.** When you set **`TESTCHIMP_ENABLE_TRACE_TAGGING=1`**, requests the test makes to the origins you list in **`TESTCHIMP_TRACE_TAG_ORIGINS`** carry two headers that identify the running test:
+
+- `x-testchimp-execution-id`: the TestChimp execution job id for the test (from the platform job manifest).
+- `x-testchimp-test-id`: the TestChimp test id (from the same manifest entry).
+
+```bash
+TESTCHIMP_ENABLE_TRACE_TAGGING=1
+TESTCHIMP_TRACE_TAG_ORIGINS=https://shop.example.com,https://api.example.com
+```
+
+- Origins are exact: scheme, host and port. Paths, wildcards and credentials are rejected with a warning. Requests to any other origin are not touched.
+- Applies to the `page` fixture (browser requests from the test's context) and the `request` fixture (API requests). It does not apply to `context.request` or to pages opened with `context.newPage()` on a different context.
+- A header the test sets itself wins.
+- Only ids the run knows are sent. Local runs without a manifest entry send nothing.
+- **CORS:** browser requests to another origin with custom headers trigger a preflight. The system under test must allow `x-testchimp-execution-id` and `x-testchimp-test-id` in `Access-Control-Allow-Headers`, or the browser blocks the request. Same-origin requests are not affected.
+
 ### 3. Run tests
 
 ```bash

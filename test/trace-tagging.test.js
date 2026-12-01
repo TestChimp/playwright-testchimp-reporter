@@ -123,31 +123,55 @@ test('tagsForUrl resolves relative URLs against the project baseURL', () => {
   assert.deepEqual(m.tagsForUrl('/api/cart', other), {});
 });
 
-test('attachTraceTagsToContext routes only allowlisted origins and sets the headers', async () => {
-  const m = tags();
-  const tagging = taggingFor(['https://shop.example.com']);
-  const calls = [];
-  const context = {
+test('originsUrlPattern matches only the allowlisted origins, so other requests are never routed', () => {
+  const pattern = tags().originsUrlPattern(['https://shop.example.com', 'http://localhost:3000', 'http://[::1]:8080']);
+  assert.ok(pattern instanceof RegExp);
+  assert.equal(pattern.test('https://shop.example.com/'), true);
+  assert.equal(pattern.test('https://shop.example.com/api/cart?x=1'), true);
+  assert.equal(pattern.test('http://localhost:3000/a'), true);
+  assert.equal(pattern.test('http://[::1]:8080/a'), true);
+  assert.equal(pattern.test('https://shop.example.com.evil.net/'), false);
+  assert.equal(pattern.test('https://shopxexample.com/'), false);
+  assert.equal(pattern.test('http://localhost:30001/'), false);
+  assert.equal(pattern.test('https://other.example.com/?u=https://shop.example.com/'), false);
+});
+
+function fakeContext() {
+  const routes = [];
+  return {
+    routes,
     async route(matcher, handler) {
-      calls.push({ matcher, handler });
+      routes.push({ matcher, handler });
     },
   };
+}
 
-  assert.equal(await m.attachTraceTagsToContext(context, tagging), true);
-  assert.equal(calls.length, 1);
-  const { matcher, handler } = calls[0];
-  assert.equal(matcher(new URL('https://shop.example.com/a')), true);
-  assert.equal(matcher(new URL('https://other.example.com/a')), false);
-
+function fakeRoute() {
   const fallbacks = [];
-  const route = {
+  return {
+    fallbacks,
     async fallback(options) {
       fallbacks.push(options);
     },
   };
-  const request = { headers: () => ({ accept: '*/*', 'x-testchimp-test-id': 'mine' }) };
+}
+
+test('attachTraceTagsToContext routes only allowlisted origins and sets the headers', async () => {
+  const m = tags();
+  const tagging = taggingFor(['https://shop.example.com']);
+  const context = fakeContext();
+
+  assert.equal(await m.attachTraceTagsToContext(context, tagging), true);
+  assert.equal(context.routes.length, 1);
+  const { matcher, handler } = context.routes[0];
+  assert.ok(matcher instanceof RegExp, 'a RegExp keeps Playwright from sending every request to the handler');
+  assert.equal(matcher.test('https://shop.example.com/a'), true);
+  assert.equal(matcher.test('https://other.example.com/a'), false);
+
+  const route = fakeRoute();
+  const request = { url: () => 'https://shop.example.com/a', headers: () => ({ accept: '*/*', 'x-testchimp-test-id': 'mine' }) };
   await handler(route, request);
-  assert.deepEqual(fallbacks, [
+  assert.deepEqual(route.fallbacks, [
     {
       headers: {
         accept: '*/*',
@@ -158,35 +182,46 @@ test('attachTraceTagsToContext routes only allowlisted origins and sets the head
   ]);
 });
 
-test('attachTraceTagsToContext registers once per context and does nothing without origins or identity', async () => {
+test('a context reused by a second test sends the second test’s ids, and nothing after a test ends', async () => {
   const m = tags();
-  let routes = 0;
-  const context = {
-    async route() {
-      routes += 1;
-    },
+  const context = fakeContext();
+  const first = taggingFor(['https://shop.example.com'], { executionId: 'exec-1', testId: 'test-1' });
+  const second = taggingFor(['https://shop.example.com'], { executionId: 'exec-2', testId: 'test-2' });
+  const request = { url: () => 'https://shop.example.com/a', headers: () => ({}) };
+  const send = async () => {
+    const route = fakeRoute();
+    await context.routes[0].handler(route, request);
+    return route.fallbacks[0];
   };
-  await m.attachTraceTagsToContext(context, taggingFor(['https://shop.example.com']));
-  await m.attachTraceTagsToContext(context, taggingFor(['https://shop.example.com']));
-  assert.equal(routes, 1);
 
-  const empty = { async route() { routes += 1; } };
+  assert.equal(await m.attachTraceTagsToContext(context, first), true);
+  assert.deepEqual((await send()).headers, { 'x-testchimp-execution-id': 'exec-1', 'x-testchimp-test-id': 'test-1' });
+  m.detachTraceTagsFromContext(context, first);
+  assert.equal(await send(), undefined, 'between tests the request goes out untouched');
+
+  assert.equal(await m.attachTraceTagsToContext(context, second), true);
+  assert.equal(context.routes.length, 1, 'the route is registered once per context');
+  assert.deepEqual((await send()).headers, { 'x-testchimp-execution-id': 'exec-2', 'x-testchimp-test-id': 'test-2' });
+
+  // A late detach from the first test must not switch off the second one.
+  m.detachTraceTagsFromContext(context, first);
+  assert.equal((await send()).headers['x-testchimp-test-id'], 'test-2');
+  m.detachTraceTagsFromContext(context, second);
+  assert.equal(await send(), undefined);
+});
+
+test('attachTraceTagsToContext does nothing without origins or identity', async () => {
+  const m = tags();
+  const empty = fakeContext();
   assert.equal(await m.attachTraceTagsToContext(empty, taggingFor([])), false);
   assert.equal(await m.attachTraceTagsToContext(empty, taggingFor(['https://shop.example.com'], {})), false);
-  assert.equal(routes, 1);
+  assert.equal(empty.routes.length, 0);
 });
 
 test('a failing route handler falls back to the original request', async () => {
   const m = tags();
-  let handler;
-  await m.attachTraceTagsToContext(
-    {
-      async route(_matcher, h) {
-        handler = h;
-      },
-    },
-    taggingFor(['https://shop.example.com'])
-  );
+  const context = fakeContext();
+  await m.attachTraceTagsToContext(context, taggingFor(['https://shop.example.com']));
   const calls = [];
   const route = {
     async fallback(options) {
@@ -194,50 +229,192 @@ test('a failing route handler falls back to the original request', async () => {
       if (options) throw new Error('boom');
     },
   };
-  await handler(route, { headers: () => ({}) });
+  await context.routes[0].handler(route, { url: () => 'https://shop.example.com/', headers: () => ({}) });
   assert.equal(calls.length, 2);
   assert.equal(calls[1], undefined);
 });
 
+/** A fake APIRequestContext whose `fetch` answers from a routing table keyed by absolute URL. */
+function fakeApiContext(table = {}, baseURL = 'https://shop.example.com') {
+  const seen = [];
+  const respond = (url, options) => {
+    const absolute = new URL(url, baseURL).toString();
+    seen.push({ url: absolute, options });
+    const entry = table[absolute] ?? { status: 200 };
+    return {
+      status: () => entry.status,
+      headers: () => (entry.location ? { location: entry.location } : {}),
+      url: () => absolute,
+      async dispose() {},
+    };
+  };
+  return {
+    seen,
+    baseURL,
+    async fetch(url, options) {
+      return respond(url, options);
+    },
+    async get(url, options) {
+      return respond(url, { ...options, method: 'GET', via: 'get' });
+    },
+  };
+}
+
 test('wrapRequestContextForTraceTags adds headers to allowlisted calls and keeps explicit headers', async () => {
   const m = tags();
-  const seen = [];
-  const request = {
-    async get(url, options) {
-      seen.push({ method: 'get', url, options });
-      return { ok: true };
-    },
-    async fetch(url, options) {
-      seen.push({ method: 'fetch', url, options });
-      return { ok: true };
-    },
-    baseURL: 'https://shop.example.com',
-  };
+  const request = fakeApiContext();
   const wrapped = m.wrapRequestContextForTraceTags(request, taggingFor(['https://shop.example.com']));
 
   await wrapped.get('https://shop.example.com/api/a', { headers: { 'X-TestChimp-Test-Id': 'mine' } });
   await wrapped.fetch('https://shop.example.com/api/b');
   await wrapped.get('https://elsewhere.example.com/api/c');
-  await wrapped.get('/relative-without-base');
 
-  assert.deepEqual(seen[0].options.headers, {
+  assert.deepEqual(request.seen[0].options.headers, {
     'X-TestChimp-Test-Id': 'mine',
     'x-testchimp-execution-id': 'exec-123',
   });
-  assert.deepEqual(seen[1].options.headers, {
+  assert.equal(request.seen[0].options.method, 'GET');
+  assert.equal(request.seen[0].options.maxRedirects, 0, 'tagged calls follow redirects themselves');
+  assert.deepEqual(request.seen[1].options.headers, {
     'x-testchimp-execution-id': 'exec-123',
     'x-testchimp-test-id': 'test-abc',
   });
-  assert.equal(seen[2].options, undefined);
-  assert.equal(seen[3].url, '/relative-without-base');
-  assert.equal(seen[3].options, undefined);
+  // Untagged calls reach the original method unchanged.
+  assert.equal(request.seen[2].options.via, 'get');
+  assert.equal(request.seen[2].options.headers, undefined);
+  assert.equal(request.seen[2].options.maxRedirects, undefined);
   assert.equal(wrapped.baseURL, 'https://shop.example.com');
+});
+
+test('wrapRequestContextForTraceTags leaves relative URLs alone when there is no baseURL', async () => {
+  const m = tags();
+  const seen = [];
+  const request = {
+    async get(url, options) {
+      seen.push({ url, options });
+    },
+  };
+  await m.wrapRequestContextForTraceTags(request, taggingFor(['https://shop.example.com'])).get('/relative-without-base');
+  assert.deepEqual(seen, [{ url: '/relative-without-base', options: undefined }]);
+});
+
+test('API redirects drop the tags on hops outside the allowlist and keep them on hops inside it', async () => {
+  const m = tags();
+  const request = fakeApiContext({
+    'https://shop.example.com/login': { status: 302, location: 'https://idp.example.net/authorize' },
+    'https://idp.example.net/authorize': { status: 302, location: 'https://shop.example.com/callback' },
+  });
+  const wrapped = m.wrapRequestContextForTraceTags(request, taggingFor(['https://shop.example.com'], IDENTITY, 'https://shop.example.com'));
+
+  const response = await wrapped.get('/login', { headers: { accept: 'text/html' } });
+  assert.equal(response.url(), 'https://shop.example.com/callback');
+  assert.deepEqual(
+    request.seen.map((s) => [s.url, s.options.headers['x-testchimp-test-id'] ?? null, s.options.headers.accept]),
+    [
+      ['https://shop.example.com/login', 'test-abc', 'text/html'],
+      ['https://idp.example.net/authorize', null, 'text/html'],
+      ['https://shop.example.com/callback', 'test-abc', 'text/html'],
+    ]
+  );
+});
+
+test('API redirects follow Playwright’s method, body and credential rules', async () => {
+  const m = tags();
+  const request = fakeApiContext({
+    'https://shop.example.com/form': { status: 302, location: '/after-302' },
+    'https://shop.example.com/keep': { status: 307, location: '/after-307' },
+    'https://shop.example.com/see-other': { status: 303, location: 'https://other.example.com/done' },
+  });
+  const wrapped = m.wrapRequestContextForTraceTags(request, taggingFor(['https://shop.example.com'], IDENTITY, 'https://shop.example.com'));
+  const headers = { 'content-type': 'application/json', cookie: 'a=1', authorization: 'Bearer t' };
+
+  await wrapped.fetch('/form', { method: 'post', data: { a: 1 }, params: { q: '1' }, headers });
+  const [post, afterPost] = request.seen.splice(0);
+  assert.equal(post.options.method, 'POST');
+  assert.deepEqual(post.options.data, { a: 1 });
+  assert.equal(afterPost.options.method, 'GET', '302 after POST becomes GET');
+  assert.equal(afterPost.options.data, undefined);
+  assert.equal(afterPost.options.params, undefined);
+  assert.equal(afterPost.options.headers['content-type'], undefined);
+  assert.equal(afterPost.options.headers.cookie, undefined);
+  assert.equal(afterPost.options.headers.authorization, 'Bearer t', 'same-origin hop keeps authorization');
+
+  await wrapped.fetch('/keep', { method: 'PUT', data: 'x', headers });
+  const [, after307] = request.seen.splice(0);
+  assert.equal(after307.options.method, 'PUT');
+  assert.equal(after307.options.data, 'x');
+
+  await wrapped.fetch('/see-other', { method: 'DELETE', headers });
+  const [, after303] = request.seen.splice(0);
+  assert.equal(after303.url, 'https://other.example.com/done');
+  assert.equal(after303.options.method, 'GET');
+  assert.equal(after303.options.headers.authorization, undefined, 'cross-origin hop drops authorization');
+  assert.equal(after303.options.headers['x-testchimp-test-id'], undefined);
+});
+
+test('API redirects honour maxRedirects like Playwright', async () => {
+  const m = tags();
+  const loop = { 'https://shop.example.com/loop': { status: 302, location: '/loop' } };
+  const tagging = taggingFor(['https://shop.example.com'], IDENTITY, 'https://shop.example.com');
+
+  const request = fakeApiContext(loop);
+  await assert.rejects(m.wrapRequestContextForTraceTags(request, tagging).get('/loop'), /Max redirect count exceeded/);
+  assert.equal(request.seen.length, 21, 'the default allows 20 redirects');
+
+  const limited = fakeApiContext(loop);
+  await assert.rejects(m.wrapRequestContextForTraceTags(limited, tagging).get('/loop', { maxRedirects: 2 }), /Max redirect/);
+  assert.equal(limited.seen.length, 3);
+
+  const none = fakeApiContext(loop);
+  const response = await m.wrapRequestContextForTraceTags(none, tagging).get('/loop', { maxRedirects: 0 });
+  assert.equal(response.status(), 302, 'maxRedirects: 0 returns the redirect itself');
+  assert.equal(none.seen.length, 1);
+});
+
+test('extraHTTPHeaders count as the test’s own headers on API calls', async () => {
+  const m = tags();
+  const request = fakeApiContext();
+  const tagging = { ...taggingFor(['https://shop.example.com'], IDENTITY, 'https://shop.example.com'), extraHTTPHeaders: { 'X-TestChimp-Test-Id': 'from-use' } };
+  await m.wrapRequestContextForTraceTags(request, tagging).get('/a');
+  assert.deepEqual(request.seen[0].options.headers, { 'x-testchimp-execution-id': 'exec-123' });
 });
 
 test('wrapRequestContextForTraceTags returns the original object when there is nothing to tag', () => {
   const m = tags();
   const request = { async get() {} };
   assert.equal(m.wrapRequestContextForTraceTags(request, taggingFor([])), request);
+});
+
+test('prepareTraceTagging takes baseURL and extraHTTPHeaders from the test fixtures, not the project config', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-tagging-fixtures-'));
+  try {
+    const manifest = [{ fileId: 'f1', testId: 'smart-1', folderPath: '', fileName: 'a.spec.ts', suitePath: [], testName: 't', jobId: 'job-1' }];
+    fs.mkdirSync(path.join(dir, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'tests', '.testchimp-job-manifest.json'), JSON.stringify(manifest));
+    process.env.TESTCHIMP_TESTS_FOLDER = 'tests';
+    const env = { TESTCHIMP_ENABLE_TRACE_TAGGING: '1', TESTCHIMP_TRACE_TAG_ORIGINS: 'https://shop.example.com' };
+    const info = {
+      file: path.join(dir, 'tests', 'a.spec.ts'),
+      title: 't',
+      titlePath: ['', 't'],
+      project: { rootDir: dir, use: { baseURL: 'https://project.example.com' } },
+    };
+    const tagging = tags().prepareTraceTagging(info, dir, env, {
+      baseURL: 'https://shop.example.com',
+      extraHTTPHeaders: { 'x-testchimp-test-id': 'mine' },
+    });
+    assert.equal(tagging.baseURL, 'https://shop.example.com');
+    assert.deepEqual(tagging.extraHTTPHeaders, { 'x-testchimp-test-id': 'mine' });
+    assert.equal(tags().prepareTraceTagging(info, dir, env).baseURL, undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('parseTraceTagOrigins accepts hostnames with underscores', () => {
+  const { origins, rejected } = tags().parseTraceTagOrigins('http://my_service:8080,https://api_gw.internal');
+  assert.deepEqual([...origins].sort(), ['http://my_service:8080', 'https://api_gw.internal']);
+  assert.deepEqual(rejected, []);
 });
 
 test('resolveTraceTagIdentity reads jobId and testId from the platform manifest', () => {
@@ -274,7 +451,9 @@ test('resolveTraceTagIdentity reads jobId and testId from the platform manifest'
   }
 });
 
-test('parallel tests in one process each keep their own execution and test ids', async () => {
+// Manifest resolution only: interleaved lookups for two tests return each test's own entry. Real worker
+// isolation and context reuse are covered by the fixture tests above and in trace-tagging-browser.test.js.
+test('manifest lookups for two tests resolve to their own ids, in any order', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-tagging-parallel-'));
   try {
     const manifest = [

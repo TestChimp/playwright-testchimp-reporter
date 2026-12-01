@@ -40,6 +40,7 @@ import {
 } from './feature-flags/capture';
 import {
   attachTraceTagsToContext,
+  detachTraceTagsFromContext,
   prepareTraceTagging,
   wrapRequestContextForTraceTags,
   type TraceTagging,
@@ -199,11 +200,11 @@ function extendWebTraceTagging(test: any): any {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     _testchimpTraceTagging: [
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      async ({}: any, use: any, testInfo: any) => {
+      async ({ baseURL, extraHTTPHeaders }: { baseURL?: string; extraHTTPHeaders?: Record<string, string> }, use: any, testInfo: any) => {
         let tagging: TraceTagging | undefined;
         try {
           const projectRootDir = (testInfo.project as { rootDir?: string })?.rootDir ?? process.cwd();
-          tagging = prepareTraceTagging(testInfo, projectRootDir);
+          tagging = prepareTraceTagging(testInfo, projectRootDir, process.env, { baseURL, extraHTTPHeaders });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           // eslint-disable-next-line no-console
@@ -215,16 +216,23 @@ function extendWebTraceTagging(test: any): any {
     ],
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     page: async ({ page, _testchimpTraceTagging }: { page: any; _testchimpTraceTagging: TraceTagging | undefined }, use: any) => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let taggedContext: any;
       if (_testchimpTraceTagging) {
         try {
-          await attachTraceTagsToContext(page.context(), _testchimpTraceTagging);
+          const context = page.context();
+          if (await attachTraceTagsToContext(context, _testchimpTraceTagging)) taggedContext = context;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           // eslint-disable-next-line no-console
           console.warn(`[TestChimp] Failed to attach trace tagging (non-fatal): ${msg}`);
         }
       }
-      await use(page);
+      try {
+        await use(page);
+      } finally {
+        if (taggedContext && _testchimpTraceTagging) detachTraceTagsFromContext(taggedContext, _testchimpTraceTagging);
+      }
     },
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     request: async ({ request, _testchimpTraceTagging }: { request: any; _testchimpTraceTagging: TraceTagging | undefined }, use: any) => {

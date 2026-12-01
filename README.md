@@ -167,11 +167,17 @@ TESTCHIMP_ENABLE_TRACE_TAGGING=1
 TESTCHIMP_TRACE_TAG_ORIGINS=https://shop.example.com,https://api.example.com
 ```
 
-- Origins are exact: scheme, host and port. Paths, wildcards and credentials are rejected with a warning. Requests to any other origin are not touched.
-- Applies to the `page` fixture (browser requests from the test's context) and the `request` fixture (API requests). It does not apply to `context.request` or to pages opened with `context.newPage()` on a different context.
-- A header the test sets itself wins.
+- Origins are exact: scheme, host and port. Paths, wildcards and credentials are rejected with a warning. Requests that start at any other origin are not touched.
+- Applies to the `page` fixture (every page in the test's browser context, including popups and `context.newPage()`) and the `request` fixture (API requests). It does not apply to `page.request` or `context.request`, or to browser contexts the test creates itself with `browser.newContext()`.
+- Relative `request` URLs are resolved against the test's `baseURL`, so `test.use({ baseURL })` overrides apply.
+- A header the test sets itself wins: per call, or through `extraHTTPHeaders` (config, `test.use` or `page.setExtraHTTPHeaders`).
 - Only ids the run knows are sent. Local runs without a manifest entry send nothing.
-- **CORS:** browser requests to another origin with custom headers trigger a preflight. The system under test must allow `x-testchimp-execution-id` and `x-testchimp-test-id` in `Access-Control-Allow-Headers`, or the browser blocks the request. Same-origin requests are not affected.
+- The ids identify the test, not the attempt: a retried test sends the same values on every attempt.
+- **Redirects, `request` fixture:** redirects are followed hop by hop (same limits and method rules as Playwright), and each hop gets the headers only if its own origin is allowlisted.
+- **Redirects, browser:** the headers stay on every hop of a browser redirect, including a hop to an origin that is not allowlisted. Playwright applies route header overrides to the whole redirect chain, and routes never see the later hops. Allowlist only origins whose redirects stay inside the allowlist; for example, leave out an origin that redirects to a third-party sign-in page.
+- **Request interception:** enabling tagging turns on Playwright request interception for the allowlisted origins (requests to other origins are not routed). As with any `page.route` / `context.route`, Playwright then disables the browser HTTP cache for the whole context.
+- **Your own routes:** a `page.route` handler runs before the tagging route. If it calls `route.continue()` or `route.fulfill()`, the request is not tagged; call `route.fallback()` to keep tagging. Requests handled by a service worker are not routed by Playwright, so they are not tagged either (set `serviceWorkers: 'block'` if you need them tagged).
+- **CORS:** Playwright adds the headers after the page has sent the request, so in Chromium a cross-origin `fetch` is not preflighted because of them. Firefox and WebKit may behave differently. If a request to another origin fails with a CORS error, allow `x-testchimp-execution-id` and `x-testchimp-test-id` in `Access-Control-Allow-Headers` on the system under test.
 
 ### 3. Run tests
 

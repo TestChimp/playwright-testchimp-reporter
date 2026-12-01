@@ -9,9 +9,12 @@
  * Rules:
  * - Off by default. Nothing is added, and no request is intercepted, unless the flag is on and an origin matches.
  * - Only allowlisted origins receive the headers. Origins are exact (scheme, host and port); there are no wildcards.
- * - A header the test sets itself always wins.
+ *   API redirects are followed hop by hop so a redirect off the allowlist drops the headers. Browser redirects
+ *   cannot be: Playwright applies header overrides to every hop of a browser redirect (see the README).
+ * - A header the test sets itself (per call, or through `extraHTTPHeaders`) always wins.
  * - Only identities the run actually knows are sent. Without a manifest job id there is no execution id, and nothing
  *   is invented: a stable hash would not join to a TestChimp execution.
+ * - The ids belong to the test, not to the attempt: retries send the same values.
  * - Tagging never fails a test. Every hook falls back to the untouched request.
  */
 import {
@@ -41,8 +44,16 @@ export interface TraceTagging {
   origins: ReadonlySet<string>;
   /** The headers to send, already resolved for this test. */
   headers: Readonly<Record<string, string>>;
-  /** Used to resolve relative URLs for the request fixture. */
+  /** The test's `baseURL` fixture, used to resolve relative URLs for the request fixture. */
   baseURL?: string;
+  /** The test's `extraHTTPHeaders` fixture. The request fixture sends them on every call, so a tag set there wins. */
+  extraHTTPHeaders?: Readonly<Record<string, string>>;
+}
+
+/** Fixture values that shape tagging for one test (`baseURL`, `extraHTTPHeaders`). */
+export interface TraceTagFixtureOptions {
+  baseURL?: unknown;
+  extraHTTPHeaders?: unknown;
 }
 
 let warnedNoOrigins = false;
@@ -75,7 +86,7 @@ export function parseTraceTagOrigins(raw: string | undefined): { origins: Set<st
       rejected.push(entry);
       continue;
     }
-    const hostOk = /^[a-z0-9.-]+$/i.test(url.hostname) || url.hostname.startsWith('[');
+    const hostOk = /^[a-z0-9._-]+$/i.test(url.hostname) || url.hostname.startsWith('[');
     const bare =
       (url.protocol === 'https:' || url.protocol === 'http:') &&
       hostOk &&
@@ -146,7 +157,7 @@ export function originOf(url: string | URL): string | undefined {
 }
 
 /**
- * Resolves a request URL (absolute, or relative to the project baseURL) and returns the tag headers when its origin
+ * Resolves a request URL (absolute, or relative to the test's baseURL) and returns the tag headers when its origin
  * is allowlisted. Anything else returns nothing.
  */
 export function tagsForUrl(
@@ -165,12 +176,14 @@ export function tagsForUrl(
 
 /**
  * Decides, for one test, whether tagging applies and what it sends. Returns undefined when the flag is off, when
- * no origin is allowlisted, or when the test has no identity to send.
+ * no origin is allowlisted, or when the test has no identity to send. `fixtures` carries the test's `baseURL` and
+ * `extraHTTPHeaders` fixture values, so `test.use` overrides apply.
  */
 export function prepareTraceTagging(
   testInfo: Parameters<typeof derivePathsFromTestInfo>[0],
   projectRootDir: string,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  fixtures: TraceTagFixtureOptions = {}
 ): TraceTagging | undefined {
   if (!isTraceTaggingEnabled(env)) return undefined;
 
@@ -205,9 +218,20 @@ export function prepareTraceTagging(
     return undefined;
   }
 
-  const project = testInfo.project as { use?: { baseURL?: unknown } } | undefined;
-  const baseURL = typeof project?.use?.baseURL === 'string' ? project.use.baseURL : undefined;
-  return { origins, headers, baseURL };
+  const tagging: TraceTagging = { origins, headers };
+  if (typeof fixtures.baseURL === 'string' && fixtures.baseURL) tagging.baseURL = fixtures.baseURL;
+  const extra = stringHeaders(fixtures.extraHTTPHeaders);
+  if (extra) tagging.extraHTTPHeaders = extra;
+  return tagging;
+}
+
+function stringHeaders(value: unknown): Record<string, string> | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const headers: Record<string, string> = {};
+  for (const [name, v] of Object.entries(value as Record<string, unknown>)) {
+    if (v !== undefined && v !== null) headers[name] = String(v);
+  }
+  return Object.keys(headers).length > 0 ? headers : undefined;
 }
 
 /** Manifest lookup for one running test (same resolution the ExploreChimp fixture uses). */
@@ -228,11 +252,24 @@ export function resolveTraceTagIdentity(
   return identityFromManifestEntry(resolved?.entry);
 }
 
+function hasTags(tagging: TraceTagging | undefined): tagging is TraceTagging {
+  return !!tagging && tagging.origins.size > 0 && Object.keys(tagging.headers).length > 0;
+}
+
+/**
+ * A URL pattern that matches only the allowlisted origins. A RegExp (unlike a predicate) is matched inside
+ * Playwright, so requests to other origins are not sent to the route handler at all.
+ */
+export function originsUrlPattern(origins: Iterable<string>): RegExp {
+  const alternatives = [...origins].map((origin) => origin.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&'));
+  return new RegExp(`^(?:${alternatives.join('|')})(?:/|$)`);
+}
+
 /** Minimal surface of a Playwright browser context that tagging needs. */
 export interface RoutableContext {
   route(
-    url: (url: URL) => boolean,
-    handler: (route: RoutedRequest, request: { headers(): Record<string, string> }) => Promise<unknown>
+    url: RegExp,
+    handler: (route: RoutedRequest, request: { url(): string; headers(): Record<string, string> }) => Promise<unknown>
   ): Promise<unknown>;
 }
 
@@ -240,24 +277,35 @@ interface RoutedRequest {
   fallback(options?: { headers?: Record<string, string> }): Promise<unknown> | unknown;
 }
 
-const taggedContexts = new WeakSet<object>();
+/** The tagging of the test currently using each context. The route reads it per request, so a reused context follows the current test. */
+const contextTagState = new WeakMap<object, { tagging: TraceTagging | undefined }>();
 
 /**
  * Adds the tag headers to requests from a browser context to the allowlisted origins. Only those URLs are routed:
- * everything else passes through untouched. Routes are added once per context.
+ * everything else passes through untouched. The route is added once per context; later calls (a context reused by
+ * another test) switch it to the new test's ids. Call {@link detachTraceTagsFromContext} when the test ends.
  */
 export async function attachTraceTagsToContext(context: RoutableContext, tagging: TraceTagging): Promise<boolean> {
-  if (tagging.origins.size === 0 || Object.keys(tagging.headers).length === 0) return false;
-  if (taggedContexts.has(context as unknown as object)) return false;
-  taggedContexts.add(context as unknown as object);
+  if (!hasTags(tagging)) return false;
+  const key = context as unknown as object;
+  const existing = contextTagState.get(key);
+  if (existing) {
+    existing.tagging = tagging;
+    return true;
+  }
+  const state = { tagging: tagging as TraceTagging | undefined };
+  contextTagState.set(key, state);
 
-  await context.route(
-    (url) => tagging.origins.has(url.origin),
-    async (route, request) => {
+  try {
+    await context.route(originsUrlPattern(tagging.origins), async (route, request) => {
       try {
-        const current = request.headers();
-        const merged = mergeMissingHeaders(current, tagging.headers);
-        await route.fallback({ headers: merged });
+        const current = state.tagging;
+        const tags = current ? tagsForUrl(request.url(), current) : {};
+        if (Object.keys(tags).length === 0) {
+          await route.fallback();
+          return;
+        }
+        await route.fallback({ headers: mergeMissingHeaders(request.headers(), tags) });
       } catch {
         // Never block the request on tagging: if the route call fails, fall back to the original request.
         try {
@@ -266,40 +314,157 @@ export async function attachTraceTagsToContext(context: RoutableContext, tagging
           /* the request is already handled elsewhere */
         }
       }
-    }
-  );
+    });
+  } catch (err) {
+    contextTagState.delete(key);
+    throw err;
+  }
   return true;
 }
 
+/** Stops tagging a context's requests with this test's ids. Requests made after the test ends go out untagged. */
+export function detachTraceTagsFromContext(context: RoutableContext, tagging: TraceTagging): void {
+  const state = contextTagState.get(context as unknown as object);
+  if (state && state.tagging === tagging) state.tagging = undefined;
+}
+
 const REQUEST_METHODS = new Set(['fetch', 'get', 'post', 'put', 'patch', 'delete', 'head', 'options']);
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+/** Playwright's default `maxRedirects` for API requests. */
+const DEFAULT_MAX_REDIRECTS = 20;
+
+type RequestOptions = Record<string, unknown> & {
+  headers?: Record<string, string>;
+  method?: string;
+  maxRedirects?: number;
+  timeout?: number;
+};
+
+interface ResponseLike {
+  status(): number;
+  headers(): Record<string, string>;
+  url(): string;
+  dispose?(): Promise<void>;
+}
+
+type FetchFn = (url: string, options: RequestOptions) => Promise<unknown>;
 
 /**
  * Wraps the `request` fixture so calls to allowlisted origins carry the tag headers. Explicit headers the test passes
- * win. Other calls, and calls without a string URL, pass through unchanged.
+ * (per call or through `extraHTTPHeaders`) win. Tagged calls follow redirects hop by hop: each hop gets the headers
+ * only if its own origin is allowlisted. Other calls, and calls without a string URL, pass through unchanged.
  */
 export function wrapRequestContextForTraceTags<T extends object>(request: T, tagging: TraceTagging): T {
-  if (tagging.origins.size === 0 || Object.keys(tagging.headers).length === 0) return request;
+  if (!hasTags(tagging)) return request;
   return new Proxy(request, {
     get(target, prop) {
       const value = Reflect.get(target, prop, target) as unknown;
       if (typeof value !== 'function') return value;
       const bound = (value as (...args: unknown[]) => unknown).bind(target);
       if (typeof prop === 'string' && REQUEST_METHODS.has(prop)) {
-        return (...args: unknown[]) => bound(...withTagHeaders(args, tagging));
+        return (...args: unknown[]) => {
+          const [url, options] = args;
+          if (typeof url !== 'string') return bound(...args);
+          const opts = (options ?? {}) as RequestOptions;
+          if (Object.keys(missingTags(url, opts.headers, tagging)).length === 0) return bound(...args);
+          const fetch = Reflect.get(target, 'fetch', target) as unknown;
+          if (typeof fetch !== 'function') return bound(url, { ...opts, headers: withTags(url, opts.headers, tagging) });
+          const method = prop === 'fetch' ? opts.method ?? 'GET' : prop;
+          return fetchFollowingRedirects((fetch as FetchFn).bind(target), url, opts, method.toUpperCase(), tagging);
+        };
       }
       return bound;
     },
   }) as T;
 }
 
-function withTagHeaders(args: unknown[], tagging: TraceTagging): unknown[] {
-  const [url, options] = args;
-  if (typeof url !== 'string') return args;
+/** The tag headers a URL should get that neither the call nor `extraHTTPHeaders` already sets. */
+function missingTags(
+  url: string,
+  callHeaders: Readonly<Record<string, string>> | undefined,
+  tagging: TraceTagging
+): Record<string, string> {
   const tags = tagsForUrl(url, tagging);
-  if (Object.keys(tags).length === 0) return args;
-  const existing = (options as { headers?: Record<string, string> } | undefined)?.headers;
-  const next = { ...((options as object | undefined) ?? {}), headers: mergeMissingHeaders(existing, tags) };
-  return [url, next, ...args.slice(2)];
+  const present = new Set(
+    [...Object.keys(tagging.extraHTTPHeaders ?? {}), ...Object.keys(callHeaders ?? {})].map((k) => k.toLowerCase())
+  );
+  for (const name of Object.keys(tags)) {
+    if (present.has(name.toLowerCase())) delete tags[name];
+  }
+  return tags;
+}
+
+function withTags(url: string, callHeaders: Record<string, string> | undefined, tagging: TraceTagging): Record<string, string> {
+  return { ...(callHeaders ?? {}), ...missingTags(url, callHeaders, tagging) };
+}
+
+function removeHeader(headers: Record<string, string>, name: string): void {
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === name) delete headers[key];
+  }
+}
+
+/**
+ * Sends a tagged API request with `maxRedirects: 0` and follows redirects itself, re-deciding the tags for every hop.
+ * Mirrors Playwright's own redirect handling: the caller's `maxRedirects` (default 20) bounds the hops, 303 (and
+ * 301/302 after a POST) switch to GET without a body, a caller `cookie` header is not repeated, and `authorization`
+ * is dropped when a hop changes origin.
+ */
+async function fetchFollowingRedirects(
+  fetch: FetchFn,
+  url: string,
+  options: RequestOptions,
+  method: string,
+  tagging: TraceTagging
+): Promise<unknown> {
+  const limit = typeof options.maxRedirects === 'number' ? options.maxRedirects : DEFAULT_MAX_REDIRECTS;
+  const deadline = typeof options.timeout === 'number' && options.timeout > 0 ? Date.now() + options.timeout : undefined;
+  const callHeaders: Record<string, string> = { ...(options.headers ?? {}) };
+  let hopOptions: RequestOptions = { ...options };
+  let hopUrl = url;
+
+  for (let redirects = 0; ; redirects++) {
+    const sent: RequestOptions = { ...hopOptions, method, headers: withTags(hopUrl, callHeaders, tagging), maxRedirects: 0 };
+    if (deadline !== undefined) sent.timeout = Math.max(1, deadline - Date.now());
+    const response = await fetch(hopUrl, sent);
+    if (!isResponseLike(response) || limit === 0) return response;
+    const location = response.headers()['location'];
+    if (!REDIRECT_STATUSES.has(response.status()) || !location) return response;
+    if (redirects >= limit) {
+      await response.dispose?.().catch(() => undefined);
+      throw new Error('Max redirect count exceeded');
+    }
+
+    const from = new URL(response.url());
+    let next: URL;
+    try {
+      next = new URL(location, from);
+    } catch {
+      throw new Error(`uri requested responds with an invalid redirect URL: ${location}`);
+    }
+    await response.dispose?.().catch(() => undefined);
+
+    removeHeader(callHeaders, 'cookie');
+    if (next.origin !== from.origin) removeHeader(callHeaders, 'authorization');
+    const status = response.status();
+    hopOptions = { ...hopOptions };
+    delete hopOptions.params;
+    if (((status === 301 || status === 302) && method === 'POST') || (status === 303 && method !== 'GET' && method !== 'HEAD')) {
+      method = 'GET';
+      delete hopOptions.data;
+      delete hopOptions.form;
+      delete hopOptions.multipart;
+      for (const name of ['content-encoding', 'content-language', 'content-length', 'content-location', 'content-type']) {
+        removeHeader(callHeaders, name);
+      }
+    }
+    hopUrl = next.toString();
+  }
+}
+
+function isResponseLike(value: unknown): value is ResponseLike {
+  const r = value as Partial<ResponseLike> | null;
+  return !!r && typeof r.status === 'function' && typeof r.headers === 'function' && typeof r.url === 'function';
 }
 
 /** Test-only: forget the one-time warnings. */

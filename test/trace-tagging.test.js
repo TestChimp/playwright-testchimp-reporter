@@ -273,3 +273,42 @@ test('resolveTraceTagIdentity reads jobId and testId from the platform manifest'
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('parallel tests in one process each keep their own execution and test ids', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-tagging-parallel-'));
+  try {
+    const manifest = [
+      { fileId: 'f1', testId: 'smart-cart', folderPath: 'shop', fileName: 'cart.spec.ts', suitePath: [], testName: 'adds an item', jobId: 'job-worker-0' },
+      { fileId: 'f2', testId: 'smart-pay', folderPath: 'shop', fileName: 'pay.spec.ts', suitePath: [], testName: 'pays', jobId: 'job-worker-1' },
+    ];
+    fs.mkdirSync(path.join(dir, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'tests', '.testchimp-job-manifest.json'), JSON.stringify(manifest));
+    process.env.TESTCHIMP_TESTS_FOLDER = 'tests';
+    process.env.TESTCHIMP_ENABLE_TRACE_TAGGING = '1';
+    process.env.TESTCHIMP_TRACE_TAG_ORIGINS = 'https://shop.example.com';
+
+    const info = (file, title) => ({
+      file: path.join(dir, 'tests', 'shop', file),
+      title,
+      titlePath: ['', title],
+      project: { rootDir: dir, use: {} },
+    });
+    const cart = info('cart.spec.ts', 'adds an item');
+    const pay = info('pay.spec.ts', 'pays');
+
+    // Interleave the lookups the way concurrent workers would, and look a test up again after the other one.
+    const [a, b] = await Promise.all([
+      Promise.resolve().then(() => tags().prepareTraceTagging(cart, dir)),
+      Promise.resolve().then(() => tags().prepareTraceTagging(pay, dir)),
+    ]);
+    const again = tags().prepareTraceTagging(cart, dir);
+
+    assert.equal(a.headers['x-testchimp-execution-id'], 'job-worker-0');
+    assert.equal(a.headers['x-testchimp-test-id'], 'smart-cart');
+    assert.equal(b.headers['x-testchimp-execution-id'], 'job-worker-1');
+    assert.equal(b.headers['x-testchimp-test-id'], 'smart-pay');
+    assert.deepEqual(again.headers, a.headers, 'a later lookup of the first test must not pick up the second one');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

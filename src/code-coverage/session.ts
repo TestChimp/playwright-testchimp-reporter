@@ -318,7 +318,7 @@ export class CodeCoverageSession {
       fetchText: (url) => {
         let hit = cache.get(url);
         if (!hit) {
-          const cached = readCachedSourceMap(batchDirForMaps, url);
+          const cached = !maps || maps.from === 'served' ? readCachedSourceMap(batchDirForMaps, url) : undefined;
           hit =
             cached !== undefined
               ? Promise.resolve(cached)
@@ -345,10 +345,12 @@ export class CodeCoverageSession {
   collectServersNow(): Promise<{ units: UnitEvidence[]; sha: string }[]> {
     if (!this.serverPhase) {
       const batchDir = batchRawDir(this.ctx.batchId, this.ctx.env ?? process.env, this.ctx.cwd ?? process.cwd());
-      this.serverPhase = this.collectServers(batchDir, this.results).catch((e) => {
+      const phase = this.collectServers(batchDir, this.results).catch((e) => {
         this.log(`code coverage: server collectors failed (${(e as Error).message}).`);
-        return [];
+        if (this.serverPhase === phase) this.serverPhase = undefined; // finish() may still retry
+        return [] as { units: UnitEvidence[]; sha: string }[];
       });
+      this.serverPhase = phase;
     }
     return this.serverPhase;
   }

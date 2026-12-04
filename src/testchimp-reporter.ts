@@ -865,9 +865,13 @@ export class TestChimpReporter implements Reporter {
       }
       await this.drainAllPendingBuckets();
       if (this.codeCoverage) {
-        await this.codeCoverage.finish();
-        setActiveCodeCoverageSession(null);
-        this.codeCoverage = null;
+        try {
+          await this.codeCoverage.finish();
+        } finally {
+          setActiveCodeCoverageSession(null);
+          delete process.env.TESTCHIMP_CODE_COVERAGE_ACTIVE;
+          this.codeCoverage = null;
+        }
       }
       if (
         this.isEnabled &&
@@ -959,10 +963,13 @@ export class TestChimpReporter implements Reporter {
   /** Opens the code-coverage batch. Coverage is best-effort: any problem is logged and the run goes on. */
   private async startCodeCoverage(): Promise<void> {
     if (!isCodeCoverageEnabled() || !this.apiClient || this.options.executionMode !== 'ci') return;
+    // Set synchronously: Playwright forks workers without waiting for this async onBegin to finish.
+    process.env.TESTCHIMP_CODE_COVERAGE_ACTIVE = '1';
     try {
       const lib = await loadCoverageLib();
       if (!lib) {
         console.warn('[TestChimp] TESTCHIMP_CODE_COVERAGE is set but @testchimp/code-coverage is not installed (npm i -D @testchimp/code-coverage).');
+        delete process.env.TESTCHIMP_CODE_COVERAGE_ACTIVE;
         return;
       }
       // Workers inherit this, so the fixture and the reporter agree on where raw coverage lives.
@@ -978,8 +985,6 @@ export class TestChimpReporter implements Reporter {
       } catch {
         pluginVersion = '';
       }
-      // Workers are forked while batch_open is still in flight, so the flag must already be set when they start.
-      process.env.TESTCHIMP_CODE_COVERAGE_ACTIVE = '1';
       this.codeCoverage = await CodeCoverageSession.begin({
         api: this.apiClient,
         lib,

@@ -125,16 +125,29 @@ export function readCachedSourceMap(batchDir: string, url: string): string | und
  * Playwright stops its `webServer` before the reporter converts the raw data, so the map cannot be fetched then.
  * Best effort: a script without a map, or a failed fetch, caches nothing.
  */
+const MAX_MAP_BYTES = 20 * 1024 * 1024;
+/** Maps already tried by this process (hits and misses), so a failing map is not retried by every test. */
+const triedMaps = new Set<string>();
+
 export async function cacheSourceMap(batchDir: string, scriptUrl: string, source: string): Promise<void> {
   try {
     const m = /\/\/[#@]\s*sourceMappingURL=([^\s'"]+)\s*$/.exec(source.slice(-2000));
     if (!m || m[1].startsWith('data:')) return;
-    const mapUrl = new URL(m[1], scriptUrl).toString();
-    const file = mapCacheFile(batchDir, mapUrl);
+    const mapUrl = new URL(m[1], scriptUrl);
+    // The page controls this URL: only the script's own origin is fetched, never redirected elsewhere.
+    if (mapUrl.origin !== new URL(scriptUrl).origin) return;
+    const key = mapUrl.toString();
+    if (triedMaps.has(`${batchDir}|${key}`)) return;
+    triedMaps.add(`${batchDir}|${key}`);
+    const file = mapCacheFile(batchDir, key);
     if (fs.existsSync(file)) return;
-    const res = await fetch(mapUrl, { signal: AbortSignal.timeout(5000) });
+    const res = await fetch(key, { signal: AbortSignal.timeout(5000), redirect: 'error' });
     if (!res.ok) return;
+    if (Number(res.headers.get('content-length') ?? 0) > MAX_MAP_BYTES) return;
     const text = await res.text();
+    if (text.length > MAX_MAP_BYTES) return;
+    const json = JSON.parse(text);
+    if (!json || typeof json !== 'object' || (!Array.isArray(json.sources) && !Array.isArray(json.sections))) return;
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
     fs.writeFileSync(tmp, text);

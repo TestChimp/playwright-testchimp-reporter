@@ -73,12 +73,14 @@ export function extendWebCodeCoverage(test: any): any {
         const snapshots = [];
         for (const rec of recorders.values()) snapshots.push(...((await bounded(rec.stop(), 5000)) ?? []));
         // The app may be gone by the time the reporter converts the data: keep each script's source map now.
+        const mapJobs: Promise<unknown>[] = [];
         for (const snap of snapshots) {
           for (const sc of snap.scripts) {
-            const src = readScript(batchDir, sc.sourceHash);
-            if (src && /^https?:/i.test(sc.url)) await bounded(cacheSourceMap(batchDir, sc.url, src), 6000);
+            const src = /^https?:/i.test(sc.url) ? readScript(batchDir, sc.sourceHash) : undefined;
+            if (src) mapJobs.push(cacheSourceMap(batchDir, sc.url, src));
           }
         }
+        await bounded(Promise.all(mapJobs), 6000);
         const raw: RawClientTest = {
           ref: `${testInfo.testId}_attempt_${testInfo.retry}` + (testInfo.repeatEachIndex ? `_r${testInfo.repeatEachIndex}` : ''),
           testId: testInfo.testId,

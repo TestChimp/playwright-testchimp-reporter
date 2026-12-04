@@ -160,3 +160,31 @@ it('source maps cached during a test are readable after the app server is gone',
   assert.equal(raw.readCachedSourceMap(dir, `${base}/other.js.map`), undefined);
   await raw.cacheSourceMap(dir, `${base}/x.js`, 'no map here'); // no throw, nothing cached
 });
+
+
+it('cacheSourceMap only fetches a map from the script\'s own origin and validates it', async () => {
+  const http = require('http');
+  const os = require('os');
+  const fs = require('fs');
+  const path = require('path');
+  let hits = 0;
+  const server = http.createServer((req, res) => {
+    hits++;
+    if (req.url === '/bad.js.map') return res.end('not json');
+    if (req.url === '/r.js.map') { res.statusCode = 302; res.setHeader('location', 'http://127.0.0.1:1/x'); return res.end(); }
+    res.end('{"version":3,"sources":[]}');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-map-'));
+  await raw.cacheSourceMap(dir, `${base}/a.js`, 'x\n//# sourceMappingURL=http://localhost:1/evil.map');
+  await raw.cacheSourceMap(dir, `${base}/bad.js`, 'x\n//# sourceMappingURL=bad.js.map');
+  await raw.cacheSourceMap(dir, `${base}/r.js`, 'x\n//# sourceMappingURL=r.js.map');
+  const before = hits;
+  await raw.cacheSourceMap(dir, `${base}/bad.js`, 'x\n//# sourceMappingURL=bad.js.map'); // failure not retried
+  await new Promise((r) => server.close(r));
+  assert.equal(hits, before);
+  assert.equal(raw.readCachedSourceMap(dir, `${base}/bad.js.map`), undefined);
+  assert.equal(raw.readCachedSourceMap(dir, `${base}/r.js.map`), undefined);
+  assert.equal(raw.readCachedSourceMap(dir, 'http://localhost:1/evil.map'), undefined);
+});

@@ -5,18 +5,29 @@
 import { PageCoverageRecorder, type CdpLike } from './recorder';
 import {
   batchRawDir,
-  isCodeCoverageEnabled,
+  isCodeCoverageActive,
   writeClientTest,
   writeScriptOnce,
   type RawClientTest,
 } from './raw';
 import { readTestChimpBatchInvocationId } from '../utils';
 
+/** Coverage is best-effort: a hung page must never hold up or fail a test. */
+function bounded<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout>;
+  return Promise.race([
+    p.catch(() => undefined),
+    new Promise<undefined>((r) => {
+      timer = setTimeout(() => r(undefined), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 const META_SHA = `(() => { const m = document.querySelector('meta[name="testchimp-build-sha"]'); return m ? m.getAttribute('content') : null; })()`;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function extendWebCodeCoverage(test: any): any {
-  if (!isCodeCoverageEnabled()) return test;
+  if (!isCodeCoverageActive()) return test;
   return test.extend({
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     page: async ({ page, browserName }: any, use: any, testInfo: any) => {
@@ -35,7 +46,7 @@ export function extendWebCodeCoverage(test: any): any {
             onSource: (hash, source) => writeScriptOnce(batchDir, hash, source),
           });
           recorders.set(p, rec);
-          await rec.start();
+          await bounded(rec.start(), 3000);
         } catch (e) {
           recorders.delete(p);
           // Never fail a test over coverage.
@@ -53,14 +64,14 @@ export function extendWebCodeCoverage(test: any): any {
       } finally {
         context.off('page', onPage);
         try {
-          metaBuildSha = (await page.evaluate(META_SHA).catch(() => null)) || undefined;
+          metaBuildSha = ((await bounded(page.evaluate(META_SHA), 2000)) as string | null | undefined) || undefined;
         } catch {
           metaBuildSha = undefined;
         }
         const snapshots = [];
-        for (const rec of recorders.values()) snapshots.push(...(await rec.stop().catch(() => [])));
+        for (const rec of recorders.values()) snapshots.push(...((await bounded(rec.stop(), 5000)) ?? []));
         const raw: RawClientTest = {
-          ref: `${testInfo.testId}_attempt_${testInfo.retry}`,
+          ref: `${testInfo.testId}_attempt_${testInfo.retry}` + (testInfo.repeatEachIndex ? `_r${testInfo.repeatEachIndex}` : ''),
           testId: testInfo.testId,
           retry: testInfo.retry,
           title: testInfo.titlePath?.join(' › ') ?? testInfo.title,

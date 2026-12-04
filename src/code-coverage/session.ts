@@ -69,6 +69,26 @@ export async function loadCoverageLib(): Promise<CoverageLib | null> {
 export const MAX_CHUNK_BYTES = 3 * 1024 * 1024;
 export const MAX_CHUNK_LINES = 100_000;
 export const MAX_TESTS_PER_CHUNK = 400;
+/** The server rejects more evidence rows than this in one request. */
+export const MAX_EVIDENCE_ROWS_PER_CHUNK = 2000;
+const SHA_RE = /^[0-9a-f]{7,64}$/;
+
+async function withRetry<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
+  let last: unknown;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      last = e;
+      await new Promise((r) => setTimeout(r, 300 * (i + 1)));
+    }
+  }
+  throw last;
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  return Promise.race([p, new Promise<T>((_, rej) => setTimeout(() => rej(new Error(`${what} timed out`)), ms).unref?.())]);
+}
 
 export function chunkEvidence<T extends { executableRelLines: number[]; coveredRelLines: number[] }>(units: T[]): T[][] {
   const chunks: T[][] = [];
@@ -78,7 +98,7 @@ export function chunkEvidence<T extends { executableRelLines: number[]; coveredR
   for (const u of units) {
     const n = u.executableRelLines.length + u.coveredRelLines.length;
     const b = 200 + n * 5;
-    if (cur.length && (bytes + b > MAX_CHUNK_BYTES || lines + n > MAX_CHUNK_LINES)) {
+    if (cur.length && (cur.length >= MAX_EVIDENCE_ROWS_PER_CHUNK || bytes + b > MAX_CHUNK_BYTES || lines + n > MAX_CHUNK_LINES)) {
       chunks.push(cur);
       cur = [];
       bytes = 0;
@@ -176,11 +196,13 @@ export class CodeCoverageSession {
     const dirty = new Set<string>();
     for (const c of components) {
       const fromHead = !c.buildSha || c.buildSha.from === 'head';
-      if (fromHead && (await repo.isDirty(c.sourceRoots))) dirty.add(c.name);
+      // TestChimp's own scratch files must not make a clean tree look dirty.
+      const specs = [...c.sourceRoots.map((r) => r || '.'), ':(exclude).testchimp', ':(exclude).testchimp-batch-invocation-id'];
+      if (fromHead && (await repo.isDirty(specs))) dirty.add(c.name);
     }
     const env = ctx.env ?? process.env;
     try {
-      const resp = await ctx.api.codeCoverageBatchOpen({
+      const resp = await withTimeout(ctx.api.codeCoverageBatchOpen({
         batchInvocationId: ctx.batchId,
         environment: ctx.environment || '',
         branch: ctx.branch || '',
@@ -190,7 +212,7 @@ export class CodeCoverageSession {
         pluginVersion: ctx.pluginVersion || '',
         scannerVersion: ctx.lib.SCANNER_VERSION,
         openedAtMillis: Date.now(),
-      });
+      }), 15_000, 'batch_open');
       if (dirty.size) {
         log(`[TestChimp] code coverage: uncommitted changes under ${[...dirty].join(', ')}; this batch is marked DIRTY and will not count. Commit first.`);
       }
@@ -267,22 +289,28 @@ export class CodeCoverageSession {
           results.set(c.name, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: '' });
           continue;
         }
-        const sha = await this.resolveBuildSha(c, tests);
-        if (!sha || !(await this.ensureCommit(sha))) {
-          results.set(c.name, { status: 'CODE_COLLECTOR_UNRESOLVED', buildSha: sha ?? '' });
-          this.log(`code coverage: cannot resolve the build commit for ${c.name}${sha ? ` (${sha.slice(0, 8)})` : ''}; raw files are kept under ${batchDir}.`);
+        const wanted = await this.resolveBuildSha(c, tests);
+        const sha = wanted ? await this.fullSha(wanted) : undefined;
+        if (!sha) {
+          results.set(c.name, { status: 'CODE_COLLECTOR_UNRESOLVED', buildSha: '' });
+          this.log(`code coverage: cannot resolve the build commit for ${c.name}${wanted ? ` (${wanted.slice(0, 40)})` : ''}; raw files are kept under ${batchDir}.`);
           continue;
         }
         shas.set(c.name, sha);
         results.set(c.name, { status: 'CODE_COLLECTOR_OK', buildSha: sha });
       }
-      if (shas.size) await this.uploadEvidence(batchDir, tests, shas);
+      if (shas.size) {
+        const uploaded = await this.uploadEvidence(batchDir, tests, shas);
+        if (uploaded === 0) {
+          for (const name of shas.keys()) results.set(name, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: shas.get(name)! });
+        }
+      }
     } catch (e) {
       this.log(`code coverage: evidence upload failed (${(e as Error).message}); tests are unaffected.`);
       for (const c of this.components) if (results.get(c.name)?.status === 'CODE_COLLECTOR_OK') results.set(c.name, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: '' });
     }
     try {
-      await this.ctx.api.codeCoverageBatchClose({
+      await withRetry(() => this.ctx.api.codeCoverageBatchClose({
         batchInvocationId: this.ctx.batchId,
         collectors: this.components.map((c) => ({
           componentName: c.name,
@@ -291,23 +319,27 @@ export class CodeCoverageSession {
           buildSha: results.get(c.name)?.buildSha ?? '',
         })),
         closedAtMillis: Date.now(),
-      });
+      }));
     } catch (e) {
       this.log(`code coverage: could not close the batch (${(e as Error).message}).`);
     }
     void lib;
   }
 
-  private async ensureCommit(sha: string): Promise<boolean> {
+  /** A lowercase full SHA that exists locally (fetching it if needed), or undefined. */
+  private async fullSha(ref: string): Promise<string | undefined> {
     try {
-      if (await this.repo.hasCommit(sha)) return true;
-      return await this.repo.ensureCommit(sha);
+      const r = ref.trim();
+      let sha: string | null = await this.repo.resolveCommit(r);
+      if (!sha && /^[0-9a-fA-F]{7,40}$/.test(r) && (await this.repo.ensureCommit(r))) sha = await this.repo.resolveCommit(r);
+      sha = sha ? sha.toLowerCase() : null;
+      return sha && SHA_RE.test(sha) ? sha : undefined;
     } catch {
-      return false;
+      return undefined;
     }
   }
 
-  private async uploadEvidence(batchDir: string, tests: RawClientTest[], shas: Map<string, string>): Promise<void> {
+  private async uploadEvidence(batchDir: string, tests: RawClientTest[], shas: Map<string, string>): Promise<number> {
     const lib = this.ctx.lib;
     const io = this.ioFor();
     const repoRoot: string = this.repo.root;
@@ -362,11 +394,11 @@ export class CodeCoverageSession {
     const merged = lib.mergeEvidence([...unitsByTest.values()].flat());
     if (!merged.length) {
       this.log('code coverage: no repo functions were covered (check source maps and sourceRoots).');
-      return;
+      return 0;
     }
     const chunks = chunkEvidence(merged);
     for (const [i, chunk] of chunks.entries()) {
-      await this.ctx.api.ingestCodeFunctionEvidence({
+      await withRetry(() => this.ctx.api.ingestCodeFunctionEvidence({
         batchInvocationId: this.ctx.batchId,
         chunkIndex: i,
         chunkCount: chunks.length,
@@ -380,7 +412,7 @@ export class CodeCoverageSession {
           executableRelLines: u.executableRelLines,
           coveredRelLines: u.coveredRelLines,
         })),
-      });
+      }));
     }
 
     // 4. Per-test bitsets over the batch's function list.
@@ -391,18 +423,19 @@ export class CodeCoverageSession {
     const { functionIds, tests: bitsets } = lib.buildTestBitsets(merged.map((u) => u.functionId), coveredByTest);
     if (functionIds.length * 36 > MAX_CHUNK_BYTES) {
       this.log('code coverage: too many functions for per-test evidence in one request; skipping per-test detail.');
-      return;
+      return merged.length;
     }
     const testChunks = chunkTests(Object.entries(bitsets).map(([ref, b]) => ({ testExecutionRef: ref, coveredBitset: b })));
     for (const [i, chunk] of testChunks.entries()) {
-      await this.ctx.api.ingestCodeTestEvidence({
+      await withRetry(() => this.ctx.api.ingestCodeTestEvidence({
         batchInvocationId: this.ctx.batchId,
         chunkIndex: i,
         chunkCount: testChunks.length,
         functionIds: i === 0 ? functionIds : [],
         tests: chunk,
-      });
+      }));
     }
+    return merged.length;
   }
 }
 
@@ -455,7 +488,7 @@ function readDiskMap(repoRoot: string, dir: string, url: string): string | undef
   try {
     const rel = decodeURIComponent(new URL(url).pathname).replace(/^\/+/, '');
     const file = path.resolve(repoRoot, dir, rel);
-    if (!file.startsWith(path.resolve(repoRoot, dir))) return undefined;
+    if (!file.startsWith(path.resolve(repoRoot, dir) + path.sep)) return undefined;
     return fs.readFileSync(file, 'utf8');
   } catch {
     return undefined;

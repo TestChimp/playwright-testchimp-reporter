@@ -985,6 +985,8 @@ export class TestChimpReporter implements Reporter {
         pluginVersion,
         cwd: this.config?.rootDir || process.cwd(),
       });
+      // Workers inherit this: they record only when something will upload their files.
+      if (this.codeCoverage) process.env.TESTCHIMP_CODE_COVERAGE_ACTIVE = '1';
     } catch (e) {
       console.warn(`[TestChimp] code coverage could not start: ${(e as Error).message}`);
       this.codeCoverage = null;

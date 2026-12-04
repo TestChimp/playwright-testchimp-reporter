@@ -45,9 +45,9 @@ describe('PageCoverageRecorder', () => {
     await rec.start();
     await rec.snapshot();
     const snaps = await rec.stop();
-    assert.equal(snaps.length, 2);
+    // The second take only repeats a never-run function, so it adds nothing.
+    assert.equal(snaps.length, 1);
     assert.deepEqual(snaps[0].scripts.map((s) => s.url), ['http://localhost/app.js']);
-    assert.equal(snaps[0].scripts[0].sourceHash, snaps[1].scripts[0].sourceHash);
     assert.equal(seen.size, 1);
     assert.ok(cdp.calls.includes('Profiler.stopPreciseCoverage'));
     assert.equal(cdp.calls[cdp.calls.length - 1], 'detach');
@@ -110,5 +110,36 @@ describe('makeUrlPathResolver', () => {
     assert.equal(r('http://h:1/x.ts'), null);
     assert.equal(r('http://h:1/node_modules/y/z.ts'), null);
     assert.equal(r('http://h:1/nope.ts'), null);
+  });
+});
+
+describe('review fixes', () => {
+  it('caps evidence chunks at the server row limit', () => {
+    const unit = { executableRelLines: [1, 2], coveredRelLines: [1] };
+    const chunks = chunkEvidence(Array.from({ length: 4500 }, () => unit));
+    assert.deepEqual(chunks.map((c) => c.length), [2000, 2000, 500]);
+  });
+
+  it('keeps never-run functions once, then only functions that ran', async () => {
+    const mk = (a, b) => [{ scriptId: '1', url: 'http://l/a.js', functions: [
+      { functionName: 'a', ranges: [{ startOffset: 0, endOffset: 5, count: a }] },
+      { functionName: 'b', ranges: [{ startOffset: 6, endOffset: 9, count: b }] },
+    ] }];
+    const cdp = fakeCdp([mk(1, 0), mk(0, 0), mk(0, 1)], { 1: 'abc' });
+    const rec = new PageCoverageRecorder(cdp, { pollMs: 100000, onSource: () => {} });
+    await rec.start();
+    await rec.snapshot(); await rec.snapshot();
+    const snaps = await rec.stop();
+    assert.deepEqual(snaps.map((s) => s.scripts[0].functions.length), [2, 1]);
+  });
+
+  it('does not reuse a script hash whose source failed to store', async () => {
+    let fail = true;
+    const cdp = fakeCdp([[{ scriptId: '1', url: 'http://l/a.js', functions: [fn(1)] }], [{ scriptId: '1', url: 'http://l/a.js', functions: [fn(1)] }]], { 1: 'abc' });
+    const rec = new PageCoverageRecorder(cdp, { pollMs: 100000, onSource: () => { if (fail) { fail = false; throw new Error('disk'); } } });
+    await rec.start();
+    await rec.snapshot();
+    const snaps = await rec.stop();
+    assert.equal(snaps.length, 1);
   });
 });

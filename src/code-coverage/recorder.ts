@@ -32,6 +32,9 @@ export class PageCoverageRecorder {
   private polling: ReturnType<typeof setInterval> | undefined;
   private inFlight: Promise<void> = Promise.resolve();
   private started = false;
+  private polling_busy = false;
+  /** Scripts whose full function list (including never-run functions) is already stored. */
+  private readonly fullySeen = new Set<string>();
   private readonly hashByScriptId = new Map<string, string>();
 
   constructor(
@@ -46,7 +49,8 @@ export class PageCoverageRecorder {
     this.started = true;
     const ms = this.opts.pollMs ?? 150;
     this.polling = setInterval(() => {
-      void this.snapshot();
+      // A slow poll must not queue more polls behind it.
+      if (!this.polling_busy) void this.snapshot();
     }, ms);
     // Never keep a worker alive just for this timer.
     (this.polling as any).unref?.();
@@ -56,6 +60,19 @@ export class PageCoverageRecorder {
   snapshot(): Promise<void> {
     const run = async () => {
       if (!this.started) return;
+      this.polling_busy = true;
+      try {
+        await this.takeOnce();
+      } finally {
+        this.polling_busy = false;
+      }
+    };
+    this.inFlight = this.inFlight.then(run, run);
+    return this.inFlight;
+  }
+
+  private async takeOnce(): Promise<void> {
+    {
       let taken: any;
       try {
         taken = await this.cdp.send('Profiler.takePreciseCoverage');
@@ -67,12 +84,15 @@ export class PageCoverageRecorder {
         if (!isTrackableScriptUrl(s.url)) continue;
         const hash = await this.sourceHashOf(s.scriptId);
         if (!hash) continue;
-        scripts.push({ url: s.url, sourceHash: hash, functions: s.functions });
+        // The first sighting keeps every function, so never-run code still counts as executable. After that
+        // only functions that ran matter; the rest repeats the same count-0 list on every poll.
+        let functions = s.functions;
+        if (this.fullySeen.has(hash)) functions = functions.filter((f: any) => f.ranges?.some((r: any) => r.count > 0));
+        else this.fullySeen.add(hash);
+        if (functions.length) scripts.push({ url: s.url, sourceHash: hash, functions });
       }
       if (scripts.length) this.snapshots.push({ scripts });
-    };
-    this.inFlight = this.inFlight.then(run, run);
-    return this.inFlight;
+    }
   }
 
   async stop(): Promise<RawSnapshot[]> {
@@ -96,8 +116,8 @@ export class PageCoverageRecorder {
       const source: string = r?.scriptSource ?? '';
       if (!source) return undefined;
       const hash = hashSource(source);
-      this.hashByScriptId.set(scriptId, hash);
       this.opts.onSource(hash, source);
+      this.hashByScriptId.set(scriptId, hash); // only once the source is safely stored
       return hash;
     } catch {
       // The script's context is gone before we could read its text; nothing to map it with.

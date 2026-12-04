@@ -42,6 +42,11 @@ export function isCodeCoverageEnabled(env: NodeJS.ProcessEnv = process.env): boo
   return /^(1|true)$/i.test((env.TESTCHIMP_CODE_COVERAGE || '').trim());
 }
 
+/** Set by the reporter once the batch is open, so workers only record when something will upload it. */
+export function isCodeCoverageActive(env: NodeJS.ProcessEnv = process.env): boolean {
+  return isCodeCoverageEnabled(env) && /^(1|true)$/i.test((env.TESTCHIMP_CODE_COVERAGE_ACTIVE || '').trim());
+}
+
 export function coverageDir(env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): string {
   return env.TESTCHIMP_COVERAGE_DIR?.trim() || path.join(cwd, '.testchimp', 'coverage');
 }

@@ -10,6 +10,7 @@ import type {
 } from '@playwright/test/reporter';
 import fs from 'fs';
 import { CodeCoverageSession, loadCoverageLib } from './code-coverage/session';
+import { setActiveCodeCoverageSession } from './code-coverage/active';
 import { batchRawDir, isCodeCoverageEnabled } from './code-coverage/raw';
 import sharp from 'sharp';
 
@@ -865,6 +866,7 @@ export class TestChimpReporter implements Reporter {
       await this.drainAllPendingBuckets();
       if (this.codeCoverage) {
         await this.codeCoverage.finish();
+        setActiveCodeCoverageSession(null);
         this.codeCoverage = null;
       }
       if (
@@ -976,6 +978,8 @@ export class TestChimpReporter implements Reporter {
       } catch {
         pluginVersion = '';
       }
+      // Workers are forked while batch_open is still in flight, so the flag must already be set when they start.
+      process.env.TESTCHIMP_CODE_COVERAGE_ACTIVE = '1';
       this.codeCoverage = await CodeCoverageSession.begin({
         api: this.apiClient,
         lib,
@@ -985,11 +989,13 @@ export class TestChimpReporter implements Reporter {
         pluginVersion,
         cwd: this.config?.rootDir || process.cwd(),
       });
-      // Workers inherit this: they record only when something will upload their files.
-      if (this.codeCoverage) process.env.TESTCHIMP_CODE_COVERAGE_ACTIVE = '1';
+      // Workers record only when something will upload their files.
+      if (this.codeCoverage) setActiveCodeCoverageSession(this.codeCoverage);
+      else delete process.env.TESTCHIMP_CODE_COVERAGE_ACTIVE;
     } catch (e) {
       console.warn(`[TestChimp] code coverage could not start: ${(e as Error).message}`);
       this.codeCoverage = null;
+      delete process.env.TESTCHIMP_CODE_COVERAGE_ACTIVE;
     }
   }
 

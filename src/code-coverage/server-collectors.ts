@@ -107,12 +107,12 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
               const d = dir(group);
               fs.mkdirSync(d, { recursive: true });
               fs.writeFileSync(path.join(d, 'scripts.json'), JSON.stringify(got));
-              if (node.unreachable.length) console.log(`[TestChimp] code coverage: lost the inspector at ${node.unreachable.join(', ')} during the run.`);
+              if (node.unreachable.length) console.log(`[TestChimp] code coverage: lost the inspector at ${node.unreachable.join(', ')} during the run. If Playwright's webServer starts it, add globalTeardown: require.resolve('@testchimp/playwright/coverage-teardown') to your Playwright config.`);
               return got as any[];
             });
             const io = { readFile: (p: string) => { try { return fs.readFileSync(p, 'utf8'); } catch { return undefined; } } };
             const normalize = (r: string) => e.lib.normalizeSourcePath(r, { repoRoot: e.repoRoot });
-            const cov = await e.lib.v8ToLines(scripts, { getSource: (s: any) => s.source, io, normalize, identity: (s: any) => normalize(s.url) });
+            const cov = await e.lib.v8ToLines(scripts, { getSource: (s: any) => s.source, io, normalize, identity: (s: any) => normalize(s.url), unreportedAsUncovered: true });
             const liveBlobs = new Map<string, string>();
             for (const s of scripts) {
               const p = normalize(s.url);

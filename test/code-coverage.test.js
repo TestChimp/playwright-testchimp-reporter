@@ -143,3 +143,20 @@ describe('review fixes', () => {
     assert.equal(snaps.length, 1);
   });
 });
+
+
+it('source maps cached during a test are readable after the app server is gone', async () => {
+  const http = require('http');
+  const os = require('os');
+  const fs = require('fs');
+  const path = require('path');
+  const server = http.createServer((req, res) => { res.end(req.url === '/app.js.map' ? '{"version":3,"sources":[]}' : ''); });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-map-'));
+  await raw.cacheSourceMap(dir, `${base}/app.js`, 'var a=1;\n//# sourceMappingURL=app.js.map');
+  await new Promise((r) => server.close(r));
+  assert.equal(raw.readCachedSourceMap(dir, `${base}/app.js.map`), '{"version":3,"sources":[]}');
+  assert.equal(raw.readCachedSourceMap(dir, `${base}/other.js.map`), undefined);
+  await raw.cacheSourceMap(dir, `${base}/x.js`, 'no map here'); // no throw, nothing cached
+});

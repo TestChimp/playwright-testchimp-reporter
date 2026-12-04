@@ -6,7 +6,7 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
-import { batchRawDir, readClientTests, readScript, type RawClientTest } from './raw';
+import { batchRawDir, readCachedSourceMap, readClientTests, readScript, type RawClientTest } from './raw';
 import { createServerCollectors, type ServerCollector, type ServerLib } from './server-collectors';
 
 /** The slice of `@testchimp/code-coverage` this module uses, so tests can inject it. */
@@ -306,6 +306,7 @@ export class CodeCoverageSession {
     const maps = this.components.find((c) => c.sourceMaps)?.sourceMaps;
     const cache = new Map<string, Promise<string | undefined>>();
     const fetcher = this.ctx.fetchText ?? defaultFetchText;
+    const batchDirForMaps = batchRawDir(this.ctx.batchId, this.ctx.env ?? process.env, this.ctx.cwd ?? process.cwd());
     return {
       readFile: (p) => {
         try {
@@ -317,8 +318,11 @@ export class CodeCoverageSession {
       fetchText: (url) => {
         let hit = cache.get(url);
         if (!hit) {
+          const cached = readCachedSourceMap(batchDirForMaps, url);
           hit =
-            maps?.from === 'disk' && maps.dir
+            cached !== undefined
+              ? Promise.resolve(cached)
+              : maps?.from === 'disk' && maps.dir
               ? Promise.resolve(readDiskMap(this.repo.root, maps.dir, url))
               : maps?.from === 'inline'
                 ? Promise.resolve(undefined)
@@ -330,18 +334,32 @@ export class CodeCoverageSession {
     };
   }
 
+  private readonly results = new Map<string, { status: CollectorStatus; buildSha: string }>();
+  private serverPhase?: Promise<{ units: UnitEvidence[]; sha: string }[]>;
+
+  /**
+   * Reads every server collector now and keeps the answer for {@link finish}. Playwright stops its `webServer`
+   * before it calls the reporter's `onEnd`, so a run that lets Playwright start the server calls this from a
+   * `globalTeardown`, while the server is still up. Safe to call more than once.
+   */
+  collectServersNow(): Promise<{ units: UnitEvidence[]; sha: string }[]> {
+    if (!this.serverPhase) {
+      const batchDir = batchRawDir(this.ctx.batchId, this.ctx.env ?? process.env, this.ctx.cwd ?? process.cwd());
+      this.serverPhase = this.collectServers(batchDir, this.results).catch((e) => {
+        this.log(`code coverage: server collectors failed (${(e as Error).message}).`);
+        return [];
+      });
+    }
+    return this.serverPhase;
+  }
+
   /** Convert the batch's raw files, upload the evidence and close the batch. Never throws. */
   async finish(): Promise<void> {
     const lib = this.ctx.lib;
-    const results = new Map<string, { status: CollectorStatus; buildSha: string }>();
+    const results = this.results;
     const batchDir = batchRawDir(this.ctx.batchId, this.ctx.env ?? process.env, this.ctx.cwd ?? process.cwd());
     // Server counters are read first: they keep accumulating whatever else hits the server while we convert and upload.
-    let serverUnits: { units: UnitEvidence[]; sha: string }[] = [];
-    try {
-      serverUnits = await this.collectServers(batchDir, results);
-    } catch (e) {
-      this.log(`code coverage: server collectors failed (${(e as Error).message}).`);
-    }
+    const serverUnits = await this.collectServersNow();
     try {
       const tests = readClientTests(batchDir);
       const shas = new Map<string, string>();

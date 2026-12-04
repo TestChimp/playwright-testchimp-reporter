@@ -106,3 +106,40 @@ export function readScript(batchDir: string, hash: string): string | undefined {
     return undefined;
   }
 }
+
+function mapCacheFile(batchDir: string, url: string): string {
+  return path.join(batchDir, 'maps', `${crypto.createHash('sha1').update(url).digest('hex')}.map`);
+}
+
+/** The cached source map for a URL, if {@link cacheSourceMap} stored one during the run. */
+export function readCachedSourceMap(batchDir: string, url: string): string | undefined {
+  try {
+    return fs.readFileSync(mapCacheFile(batchDir, url), 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Fetches a served script's source map while the app is still up and keeps it with the batch's raw files.
+ * Playwright stops its `webServer` before the reporter converts the raw data, so the map cannot be fetched then.
+ * Best effort: a script without a map, or a failed fetch, caches nothing.
+ */
+export async function cacheSourceMap(batchDir: string, scriptUrl: string, source: string): Promise<void> {
+  try {
+    const m = /\/\/[#@]\s*sourceMappingURL=([^\s'"]+)\s*$/.exec(source.slice(-2000));
+    if (!m || m[1].startsWith('data:')) return;
+    const mapUrl = new URL(m[1], scriptUrl).toString();
+    const file = mapCacheFile(batchDir, mapUrl);
+    if (fs.existsSync(file)) return;
+    const res = await fetch(mapUrl, { signal: AbortSignal.timeout(5000) });
+    if (!res.ok) return;
+    const text = await res.text();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+    fs.writeFileSync(tmp, text);
+    fs.renameSync(tmp, file);
+  } catch {
+    // coverage is best effort
+  }
+}

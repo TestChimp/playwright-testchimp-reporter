@@ -19,6 +19,10 @@
       "types": "./dist/reporter.d.ts",
       "default": "./dist/reporter.js"
     },
+    "./coverage-teardown": {
+      "types": "./dist/coverage-teardown.d.ts",
+      "default": "./dist/coverage-teardown.js"
+    },
     "./runtime": {
       "types": "./dist/runtime.d.ts",
       "import": "./dist/runtime.mjs",

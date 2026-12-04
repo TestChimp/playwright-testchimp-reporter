@@ -58,8 +58,25 @@ describe('server code coverage end to end', { skip: !lib && 'code-coverage lib n
     };
     const env = { TESTCHIMP_COVERAGE_DIR: path.join(repo, '.testchimp/coverage') };
     const hit = (u = '/') => fetch(`http://127.0.0.1:${port}${u}`);
-    return { repo, git, calls, api, env, hit, inspect };
+    return { repo, git, calls, api, env, hit, inspect, child };
   }
+
+  it('keeps what collectServersNow read when the server exits before finish (Playwright webServer teardown)', async (t) => {
+    const { calls, api, env, repo, hit, child } = await setup(t);
+    const session = await CodeCoverageSession.begin({ api, lib, batchId: 'early-batch', cwd: repo, env, log: () => {} });
+    assert.ok(session, 'session starts');
+    await hit(); await hit();
+    await session.collectServersNow();
+    const exited = new Promise((r) => child.once('exit', r));
+    child.kill();
+    await exited;
+    await session.finish();
+
+    const evidence = calls.filter((c) => c[0] === 'evidence').flatMap((c) => c[1].evidence);
+    assert.ok(evidence.some((e) => e.side === 'CODE_SIDE_SERVER' && e.coveredRelLines.length > 0), 'covered lines survive the exit');
+    const close = calls.find((c) => c[0] === 'close')[1];
+    assert.equal(close.collectors.find((c) => c.collectorType === 'node-inspector').status, 'CODE_COLLECTOR_OK');
+  });
 
   it('collects node-inspector coverage for a batch and uploads SERVER evidence', async (t) => {
     const { calls, api, env, repo, hit, inspect } = await setup(t);

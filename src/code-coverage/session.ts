@@ -262,7 +262,11 @@ export class CodeCoverageSession {
       }
       void resp;
     } catch (e) {
-      warn(`could not open the batch (${(e as Error).message})`);
+      if ((e as any)?.response?.status === 403) {
+        warn('change coverage is part of the Growth plan and the free trial, and this org does not have it. Compare plans in TestChimp, or ask us to enable it for your org.');
+      } else {
+        warn(`could not open the batch (${(e as Error).message})`);
+      }
       return null;
     }
     // Counters are zeroed only after the batch is open, so a batch that fails to open never disturbs a running server.

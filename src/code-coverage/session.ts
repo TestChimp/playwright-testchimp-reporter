@@ -1,0 +1,463 @@
+/**
+ * Reporter side of client code coverage: opens the batch, and at the end turns the raw per-test V8 files into
+ * function evidence (hashes, signatures, line numbers; never source text), uploads it, and closes the batch.
+ *
+ * Coverage must never fail a test run: every error here is logged and the run carries on.
+ */
+import * as fs from 'fs';
+import * as path from 'path';
+import { batchRawDir, readClientTests, readScript, type RawClientTest } from './raw';
+
+/** The slice of `@testchimp/code-coverage` this module uses, so tests can inject it. */
+export interface CoverageLib {
+  GitRepo: { open(cwd?: string): Promise<any> };
+  loadCodeCoverageConfig(root: string, file?: string): any | null;
+  makeScope(components: any[], opts?: { useDefaultExcludes?: boolean }): (p: string) => any;
+  inventoryAtCommit(repo: any, sha: string, opts: any): Promise<Map<string, any>>;
+  FileInventoryCache: new () => any;
+  v8ToLines(scripts: any[], opts: any): Promise<Map<string, any>>;
+  normalizeSourcePath(raw: string, opts?: { repoRoot?: string }): string | null;
+  buildEvidence(files: Iterable<any>, cov: Map<string, any>, side: 'CLIENT' | 'SERVER'): { units: UnitEvidence[] };
+  mergeEvidence(list: UnitEvidence[]): UnitEvidence[];
+  mergeCoverage(into: Map<string, any>, from: Map<string, any>): Map<string, any>;
+  buildTestBitsets(ids: Iterable<string>, coveredByTest: Map<string, Set<string>>): { functionIds: string[]; tests: Record<string, string> };
+  SCANNER_VERSION: string;
+}
+
+export interface UnitEvidence {
+  functionId: string;
+  bodyHash: string;
+  side: 'CLIENT' | 'SERVER';
+  componentName: string;
+  executableRelLines: number[];
+  coveredRelLines: number[];
+}
+
+export interface CoverageApi {
+  codeCoverageBatchOpen(body: Record<string, unknown>): Promise<Record<string, unknown>>;
+  codeCoverageBatchClose(body: Record<string, unknown>): Promise<Record<string, unknown>>;
+  ingestCodeFunctionEvidence(body: Record<string, unknown>): Promise<void>;
+  ingestCodeTestEvidence(body: Record<string, unknown>): Promise<void>;
+}
+
+export interface SessionContext {
+  api: CoverageApi;
+  lib: CoverageLib;
+  batchId: string;
+  environment?: string;
+  branch?: string;
+  pluginVersion?: string;
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  log?: (line: string) => void;
+  /** Overridable for tests. */
+  fetchText?: (url: string) => Promise<string | undefined>;
+}
+
+export async function loadCoverageLib(): Promise<CoverageLib | null> {
+  try {
+    const name = '@testchimp/code-coverage';
+    return (await import(name)) as unknown as CoverageLib;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'MODULE_NOT_FOUND' || code === 'ERR_MODULE_NOT_FOUND') return null;
+    throw e;
+  }
+}
+
+/** Chunk limits sit under the ingest endpoints' 5 MB cap (and 300k lines) with headroom. */
+export const MAX_CHUNK_BYTES = 3 * 1024 * 1024;
+export const MAX_CHUNK_LINES = 100_000;
+export const MAX_TESTS_PER_CHUNK = 400;
+
+export function chunkEvidence<T extends { executableRelLines: number[]; coveredRelLines: number[] }>(units: T[]): T[][] {
+  const chunks: T[][] = [];
+  let cur: T[] = [];
+  let bytes = 0;
+  let lines = 0;
+  for (const u of units) {
+    const n = u.executableRelLines.length + u.coveredRelLines.length;
+    const b = 200 + n * 5;
+    if (cur.length && (bytes + b > MAX_CHUNK_BYTES || lines + n > MAX_CHUNK_LINES)) {
+      chunks.push(cur);
+      cur = [];
+      bytes = 0;
+      lines = 0;
+    }
+    cur.push(u);
+    bytes += b;
+    lines += n;
+  }
+  if (cur.length) chunks.push(cur);
+  return chunks;
+}
+
+export function chunkTests(tests: { testExecutionRef: string; coveredBitset: string }[]): { testExecutionRef: string; coveredBitset: string }[][] {
+  const chunks: { testExecutionRef: string; coveredBitset: string }[][] = [];
+  let cur: typeof tests = [];
+  let bytes = 0;
+  for (const t of tests) {
+    const b = t.testExecutionRef.length + t.coveredBitset.length + 40;
+    if (cur.length && (cur.length >= MAX_TESTS_PER_CHUNK || bytes + b > MAX_CHUNK_BYTES)) {
+      chunks.push(cur);
+      cur = [];
+      bytes = 0;
+    }
+    cur.push(t);
+    bytes += b;
+  }
+  if (cur.length) chunks.push(cur);
+  return chunks;
+}
+
+interface BrowserComponent {
+  name: string;
+  sourceRoots: string[];
+  buildSha?: { from: string; var?: string; url?: string; jsonPath?: string };
+  sourceMaps?: { from: string; dir?: string };
+}
+
+type CollectorStatus =
+  | 'CODE_COLLECTOR_OK'
+  | 'CODE_COLLECTOR_NOT_COLLECTED'
+  | 'CODE_COLLECTOR_UNRESOLVED'
+  | 'CODE_COLLECTOR_DIRTY';
+
+export class CodeCoverageSession {
+  private constructor(
+    private readonly ctx: SessionContext,
+    private readonly repo: any,
+    private readonly config: any,
+    private readonly components: BrowserComponent[],
+    private readonly dirtyComponents: Set<string>,
+    private readonly headSha: string,
+  ) {}
+
+  private log(line: string) {
+    (this.ctx.log ?? ((l) => console.log(l)))(`[TestChimp] ${line}`);
+  }
+
+  /** Returns null (after logging why) when coverage cannot run; the test run is unaffected. */
+  static async begin(ctx: SessionContext): Promise<CodeCoverageSession | null> {
+    const log = ctx.log ?? ((l) => console.log(l));
+    const warn = (m: string) => log(`[TestChimp] code coverage off: ${m}`);
+    let repo: any;
+    try {
+      repo = await ctx.lib.GitRepo.open(ctx.cwd ?? process.cwd());
+    } catch (e) {
+      warn(`not inside a git repository (${(e as Error).message})`);
+      return null;
+    }
+    let config: any;
+    try {
+      config = ctx.lib.loadCodeCoverageConfig(repo.root);
+    } catch (e) {
+      warn(`.testchimp/coverage.json is invalid: ${(e as Error).message}`);
+      return null;
+    }
+    if (!config) {
+      warn('TESTCHIMP_CODE_COVERAGE is set but .testchimp/coverage.json was not found. Run /testchimp setup code-coverage.');
+      return null;
+    }
+    const components: BrowserComponent[] = [];
+    for (const c of config.components as any[]) {
+      const b = (c.collectors ?? []).find((x: any) => x.type === 'browser');
+      if (b) components.push({ name: c.name, sourceRoots: c.sourceRoots, buildSha: b.buildSha, sourceMaps: b.sourceMaps });
+    }
+    if (!components.length) {
+      warn('no component has a "browser" collector in .testchimp/coverage.json');
+      return null;
+    }
+    const head: string | null = await repo.resolveCommit('HEAD');
+    if (!head) {
+      warn('the repository has no commits');
+      return null;
+    }
+    const dirty = new Set<string>();
+    for (const c of components) {
+      const fromHead = !c.buildSha || c.buildSha.from === 'head';
+      if (fromHead && (await repo.isDirty(c.sourceRoots))) dirty.add(c.name);
+    }
+    const env = ctx.env ?? process.env;
+    try {
+      const resp = await ctx.api.codeCoverageBatchOpen({
+        batchInvocationId: ctx.batchId,
+        environment: ctx.environment || '',
+        branch: ctx.branch || '',
+        collectors: components.map((c) => ({ componentName: c.name, collectorType: 'browser', endpoint: '', resetCapable: false })),
+        shared: /^(1|true)$/i.test((env.TESTCHIMP_COVERAGE_SHARED || '').trim()),
+        dirtySource: dirty.size > 0,
+        pluginVersion: ctx.pluginVersion || '',
+        scannerVersion: ctx.lib.SCANNER_VERSION,
+        openedAtMillis: Date.now(),
+      });
+      if (dirty.size) {
+        log(`[TestChimp] code coverage: uncommitted changes under ${[...dirty].join(', ')}; this batch is marked DIRTY and will not count. Commit first.`);
+      }
+      void resp;
+    } catch (e) {
+      warn(`could not open the batch (${(e as Error).message})`);
+      return null;
+    }
+    return new CodeCoverageSession(ctx, repo, config, components, dirty, head);
+  }
+
+  private async resolveBuildSha(c: BrowserComponent, tests: RawClientTest[]): Promise<string | undefined> {
+    const spec = c.buildSha ?? { from: 'head' };
+    const env = this.ctx.env ?? process.env;
+    if (spec.from === 'head') return this.headSha;
+    if (spec.from === 'env') return (env[spec.var ?? ''] || '').trim() || undefined;
+    if (spec.from === 'meta') return tests.map((t) => t.metaBuildSha).find((s) => !!s)?.trim();
+    if (spec.from === 'url') {
+      try {
+        const text = await (this.ctx.fetchText ?? defaultFetchText)(spec.url!);
+        if (!text) return undefined;
+        let v: any = JSON.parse(text);
+        for (const part of (spec.jsonPath ?? '').split('.').filter(Boolean)) v = v?.[part];
+        return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
+  private ioFor(): { readFile(p: string): string | undefined; fetchText(url: string): Promise<string | undefined> } {
+    const maps = this.components.find((c) => c.sourceMaps)?.sourceMaps;
+    const cache = new Map<string, Promise<string | undefined>>();
+    const fetcher = this.ctx.fetchText ?? defaultFetchText;
+    return {
+      readFile: (p) => {
+        try {
+          return fs.readFileSync(p, 'utf8');
+        } catch {
+          return undefined;
+        }
+      },
+      fetchText: (url) => {
+        let hit = cache.get(url);
+        if (!hit) {
+          hit =
+            maps?.from === 'disk' && maps.dir
+              ? Promise.resolve(readDiskMap(this.repo.root, maps.dir, url))
+              : maps?.from === 'inline'
+                ? Promise.resolve(undefined)
+                : fetcher(url);
+          cache.set(url, hit);
+        }
+        return hit;
+      },
+    };
+  }
+
+  /** Convert the batch's raw files, upload the evidence and close the batch. Never throws. */
+  async finish(): Promise<void> {
+    const lib = this.ctx.lib;
+    const results = new Map<string, { status: CollectorStatus; buildSha: string }>();
+    try {
+      const batchDir = batchRawDir(this.ctx.batchId, this.ctx.env ?? process.env, this.ctx.cwd ?? process.cwd());
+      const tests = readClientTests(batchDir);
+      const shas = new Map<string, string>();
+      for (const c of this.components) {
+        if (this.dirtyComponents.has(c.name)) {
+          results.set(c.name, { status: 'CODE_COLLECTOR_DIRTY', buildSha: this.headSha });
+          continue;
+        }
+        if (!tests.length) {
+          results.set(c.name, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: '' });
+          continue;
+        }
+        const sha = await this.resolveBuildSha(c, tests);
+        if (!sha || !(await this.ensureCommit(sha))) {
+          results.set(c.name, { status: 'CODE_COLLECTOR_UNRESOLVED', buildSha: sha ?? '' });
+          this.log(`code coverage: cannot resolve the build commit for ${c.name}${sha ? ` (${sha.slice(0, 8)})` : ''}; raw files are kept under ${batchDir}.`);
+          continue;
+        }
+        shas.set(c.name, sha);
+        results.set(c.name, { status: 'CODE_COLLECTOR_OK', buildSha: sha });
+      }
+      if (shas.size) await this.uploadEvidence(batchDir, tests, shas);
+    } catch (e) {
+      this.log(`code coverage: evidence upload failed (${(e as Error).message}); tests are unaffected.`);
+      for (const c of this.components) if (results.get(c.name)?.status === 'CODE_COLLECTOR_OK') results.set(c.name, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: '' });
+    }
+    try {
+      await this.ctx.api.codeCoverageBatchClose({
+        batchInvocationId: this.ctx.batchId,
+        collectors: this.components.map((c) => ({
+          componentName: c.name,
+          collectorType: 'browser',
+          status: results.get(c.name)?.status ?? 'CODE_COLLECTOR_NOT_COLLECTED',
+          buildSha: results.get(c.name)?.buildSha ?? '',
+        })),
+        closedAtMillis: Date.now(),
+      });
+    } catch (e) {
+      this.log(`code coverage: could not close the batch (${(e as Error).message}).`);
+    }
+    void lib;
+  }
+
+  private async ensureCommit(sha: string): Promise<boolean> {
+    try {
+      if (await this.repo.hasCommit(sha)) return true;
+      return await this.repo.ensureCommit(sha);
+    } catch {
+      return false;
+    }
+  }
+
+  private async uploadEvidence(batchDir: string, tests: RawClientTest[], shas: Map<string, string>): Promise<void> {
+    const lib = this.ctx.lib;
+    const io = this.ioFor();
+    const repoRoot: string = this.repo.root;
+
+    const scope = lib.makeScope(
+      this.config.components.map((c: any) => ({ name: c.name, sourceRoots: c.sourceRoots, exclude: c.exclude ?? [] })),
+      { useDefaultExcludes: this.config.useDefaultExcludes },
+    );
+    const tree: Map<string, string> = await this.repo.lsTree(this.headSha);
+    const byUrl = makeUrlPathResolver(tree.keys(), (p) => !!scope(p));
+    // 1. Raw V8 -> repo line coverage, per test (snapshots of a test are unioned).
+    const covByTest = new Map<string, Map<string, any>>();
+    for (const t of tests) {
+      let cov: Map<string, any> = new Map();
+      for (const snap of t.snapshots) {
+        const scripts = snap.scripts.map((s) => ({ url: s.url, scriptId: s.sourceHash, functions: s.functions }));
+        const part = await lib.v8ToLines(scripts, {
+          getSource: (s: any) => readScript(batchDir, s.scriptId),
+          io,
+          normalize: (resolved: string) =>
+            lib.normalizeSourcePath(resolved, { repoRoot }) ?? (/^https?:\/\//i.test(resolved) ? byUrl(resolved) : null),
+        });
+        cov = lib.mergeCoverage(cov, part);
+      }
+      covByTest.set(t.ref, cov);
+    }
+
+    // 2. Inventory at each component's build commit, restricted to files the tests touched.
+    const touched = new Set<string>();
+    for (const cov of covByTest.values()) for (const p of cov.keys()) touched.add(p);
+    const pathsByComponent = new Map<string, string[]>();
+    for (const p of touched) {
+      const m = scope(p);
+      if (!m || !shas.has(m.component.name)) continue;
+      (pathsByComponent.get(m.component.name) ?? pathsByComponent.set(m.component.name, []).get(m.component.name)!).push(p);
+    }
+    const cache = new lib.FileInventoryCache();
+    const unitsByTest = new Map<string, UnitEvidence[]>();
+    const buildShaOf = new Map<string, string>();
+    for (const [name, paths] of pathsByComponent) {
+      const sha = shas.get(name)!;
+      const inventory = await lib.inventoryAtCommit(this.repo, sha, { paths, scope, cache });
+      for (const [ref, cov] of covByTest) {
+        const { units } = lib.buildEvidence(inventory.values(), cov, 'CLIENT');
+        if (!units.length) continue;
+        (unitsByTest.get(ref) ?? unitsByTest.set(ref, []).get(ref)!).push(...units);
+        for (const u of units) buildShaOf.set(u.functionId, sha);
+      }
+    }
+
+    // 3. Batch-level evidence (union over tests), uploaded in chunks.
+    const merged = lib.mergeEvidence([...unitsByTest.values()].flat());
+    if (!merged.length) {
+      this.log('code coverage: no repo functions were covered (check source maps and sourceRoots).');
+      return;
+    }
+    const chunks = chunkEvidence(merged);
+    for (const [i, chunk] of chunks.entries()) {
+      await this.ctx.api.ingestCodeFunctionEvidence({
+        batchInvocationId: this.ctx.batchId,
+        chunkIndex: i,
+        chunkCount: chunks.length,
+        scannerVersion: lib.SCANNER_VERSION,
+        evidence: chunk.map((u) => ({
+          functionId: u.functionId,
+          bodyHash: u.bodyHash,
+          side: 'CODE_SIDE_CLIENT',
+          componentName: u.componentName,
+          buildSha: buildShaOf.get(u.functionId) ?? '',
+          executableRelLines: u.executableRelLines,
+          coveredRelLines: u.coveredRelLines,
+        })),
+      });
+    }
+
+    // 4. Per-test bitsets over the batch's function list.
+    const coveredByTest = new Map<string, Set<string>>();
+    for (const [ref, units] of unitsByTest) {
+      coveredByTest.set(ref, new Set(units.filter((u) => u.coveredRelLines.length > 0).map((u) => u.functionId)));
+    }
+    const { functionIds, tests: bitsets } = lib.buildTestBitsets(merged.map((u) => u.functionId), coveredByTest);
+    if (functionIds.length * 36 > MAX_CHUNK_BYTES) {
+      this.log('code coverage: too many functions for per-test evidence in one request; skipping per-test detail.');
+      return;
+    }
+    const testChunks = chunkTests(Object.entries(bitsets).map(([ref, b]) => ({ testExecutionRef: ref, coveredBitset: b })));
+    for (const [i, chunk] of testChunks.entries()) {
+      await this.ctx.api.ingestCodeTestEvidence({
+        batchInvocationId: this.ctx.batchId,
+        chunkIndex: i,
+        chunkCount: testChunks.length,
+        functionIds: i === 0 ? functionIds : [],
+        tests: chunk,
+      });
+    }
+  }
+}
+
+/**
+ * Maps a served source URL (vite, esbuild, plain http: the lib leaves these unresolved) to a repo file by the
+ * longest path suffix that matches exactly one in-scope file. Ambiguous or unknown URLs map to null.
+ */
+export function makeUrlPathResolver(repoPaths: Iterable<string>, inScope: (p: string) => boolean): (url: string) => string | null {
+  const byBase = new Map<string, string[]>();
+  for (const p of repoPaths) {
+    if (!inScope(p)) continue;
+    const base = p.slice(p.lastIndexOf('/') + 1);
+    (byBase.get(base) ?? byBase.set(base, []).get(base)!).push(p);
+  }
+  return (url) => {
+    let pathname: string;
+    try {
+      pathname = decodeURIComponent(new URL(url).pathname);
+    } catch {
+      return null;
+    }
+    const parts = pathname.split('/').filter((x) => x && x !== '.' && x !== '..');
+    if (!parts.length || parts.includes('node_modules')) return null;
+    const candidates = byBase.get(parts[parts.length - 1]);
+    if (!candidates) return null;
+    for (let i = 0; i < parts.length; i++) {
+      const suffix = parts.slice(i).join('/');
+      const hits = candidates.filter((c) => c === suffix || c.endsWith('/' + suffix));
+      if (hits.length === 1) return hits[0];
+      if (hits.length > 1) return null;
+    }
+    return null;
+  };
+}
+
+async function defaultFetchText(url: string): Promise<string | undefined> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 10_000);
+  try {
+    const r = await fetch(url, { signal: ctl.signal });
+    return r.ok ? await r.text() : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function readDiskMap(repoRoot: string, dir: string, url: string): string | undefined {
+  try {
+    const rel = decodeURIComponent(new URL(url).pathname).replace(/^\/+/, '');
+    const file = path.resolve(repoRoot, dir, rel);
+    if (!file.startsWith(path.resolve(repoRoot, dir))) return undefined;
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return undefined;
+  }
+}

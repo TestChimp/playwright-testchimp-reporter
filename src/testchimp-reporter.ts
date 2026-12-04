@@ -9,6 +9,8 @@ import type {
   TestError
 } from '@playwright/test/reporter';
 import fs from 'fs';
+import { CodeCoverageSession, loadCoverageLib } from './code-coverage/session';
+import { batchRawDir, isCodeCoverageEnabled } from './code-coverage/raw';
 import sharp from 'sharp';
 
 import { TestChimpApiClient } from './api-client';
@@ -156,6 +158,8 @@ export class TestChimpReporter implements Reporter {
 
   // Flag to indicate if reporter is properly configured
   private isEnabled: boolean = false;
+  /** Client code coverage (TESTCHIMP_CODE_COVERAGE=1); null when off or when it could not start. */
+  private codeCoverage: CodeCoverageSession | null = null;
   /**
    * Fire-and-forget HTTP tails keyed by scriptservice job id (manifest jobId for platform/step_end,
    * TESTCHIMP_REPAIR_JOB_ID for repair_step_end). Drains in onTestEnd only await that job's bucket so
@@ -239,6 +243,7 @@ export class TestChimpReporter implements Reporter {
 
     this.apiClient = new TestChimpApiClient(backendUrl, apiKey || 'local-repair', projectId || '', this.options.verbose);
     this.isEnabled = true;
+    await this.startCodeCoverage();
 
     const envTcBackend = process.env.TESTCHIMP_BACKEND_URL;
     const envTcIngress = process.env.TESTCHIMP_INGRESS_URL;
@@ -858,6 +863,10 @@ export class TestChimpReporter implements Reporter {
         console.log(`[TestChimp] Waiting for ${pendingStart} pending operations to complete...`);
       }
       await this.drainAllPendingBuckets();
+      if (this.codeCoverage) {
+        await this.codeCoverage.finish();
+        this.codeCoverage = null;
+      }
       if (
         this.isEnabled &&
         this.apiClient &&
@@ -942,6 +951,43 @@ export class TestChimpReporter implements Reporter {
       this.unlinkSuiteBatchInvocationFileIfWritten();
       unlinkSmartSmokeSelectionFile(this.smartSmokeSelectionFilePath);
       this.smartSmokeSelectionFilePath = null;
+    }
+  }
+
+  /** Opens the code-coverage batch. Coverage is best-effort: any problem is logged and the run goes on. */
+  private async startCodeCoverage(): Promise<void> {
+    if (!isCodeCoverageEnabled() || !this.apiClient || this.options.executionMode !== 'ci') return;
+    try {
+      const lib = await loadCoverageLib();
+      if (!lib) {
+        console.warn('[TestChimp] TESTCHIMP_CODE_COVERAGE is set but @testchimp/code-coverage is not installed (npm i -D @testchimp/code-coverage).');
+        return;
+      }
+      // Workers inherit this, so the fixture and the reporter agree on where raw coverage lives.
+      if (!process.env.TESTCHIMP_COVERAGE_DIR) {
+        process.env.TESTCHIMP_COVERAGE_DIR = path.join(this.config?.rootDir || process.cwd(), '.testchimp', 'coverage');
+      }
+      // Raw files from an earlier run with the same batch id would be mistaken for this run's.
+      fs.rmSync(batchRawDir(this.batchInvocationId), { recursive: true, force: true });
+      let pluginVersion = '';
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        pluginVersion = require('../package.json').version || '';
+      } catch {
+        pluginVersion = '';
+      }
+      this.codeCoverage = await CodeCoverageSession.begin({
+        api: this.apiClient,
+        lib,
+        batchId: this.batchInvocationId,
+        environment: this.options.environment || undefined,
+        branch: getBranchName() || undefined,
+        pluginVersion,
+        cwd: this.config?.rootDir || process.cwd(),
+      });
+    } catch (e) {
+      console.warn(`[TestChimp] code coverage could not start: ${(e as Error).message}`);
+      this.codeCoverage = null;
     }
   }
 

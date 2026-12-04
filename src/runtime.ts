@@ -6,6 +6,7 @@
  * Pass `{ uiFixture: 'screen' }` when wrapping `@mobilewright/test`; default `page` for `@playwright/test`.
  */
 
+import { extendWebCodeCoverage } from './code-coverage/fixture';
 import * as path from 'path';
 import { createRequire } from 'module';
 import { buildCiTestInfoJson } from './ci-test-info';
@@ -345,6 +346,7 @@ export function installTrueCoverage(test: any, options: InstallTestChimpOptions 
     chain = extendWebTrueCoveragePage(chain);
     chain = extendWebFlagCapture(chain);
     chain = extendWebTraceTagging(chain);
+    chain = extendWebCodeCoverage(chain);
   }
 
   const withMark = addMarkScreenStateFixture(chain, uiFixture);

@@ -1,0 +1,103 @@
+/**
+ * On-disk layout for client-side code coverage. The fixture (in test workers) writes it and the reporter
+ * (in the main process) reads it, so the two never share memory:
+ *
+ *   <dir>/raw/<batch>/client/<ref>.json    one file per test attempt
+ *   <dir>/raw/<batch>/scripts/<hash>.js    script sources, deduplicated by content hash
+ *
+ * Nothing here leaves the machine: the reporter turns it into hashes, signatures and line numbers.
+ */
+import * as crypto from 'crypto';
+import * as fs from 'fs';
+import * as path from 'path';
+
+export interface V8FunctionCoverage {
+  functionName?: string;
+  isBlockCoverage?: boolean;
+  ranges: { startOffset: number; endOffset: number; count: number }[];
+}
+
+export interface RawScript {
+  url: string;
+  sourceHash: string;
+  functions: V8FunctionCoverage[];
+}
+
+/** One `Profiler.takePreciseCoverage` result. Snapshots of a test are unioned when converted. */
+export interface RawSnapshot {
+  scripts: RawScript[];
+}
+
+export interface RawClientTest {
+  ref: string;
+  testId: string;
+  retry: number;
+  title: string;
+  /** Value of `<meta name="testchimp-build-sha">`, when the app has one. */
+  metaBuildSha?: string;
+  snapshots: RawSnapshot[];
+}
+
+export function isCodeCoverageEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return /^(1|true)$/i.test((env.TESTCHIMP_CODE_COVERAGE || '').trim());
+}
+
+export function coverageDir(env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): string {
+  return env.TESTCHIMP_COVERAGE_DIR?.trim() || path.join(cwd, '.testchimp', 'coverage');
+}
+
+export function batchRawDir(batchId: string, env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): string {
+  return path.join(coverageDir(env, cwd), 'raw', safeName(batchId));
+}
+
+export function safeName(s: string): string {
+  return s.replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 120) || '_';
+}
+
+export function hashSource(source: string): string {
+  return crypto.createHash('sha256').update(source).digest('hex').slice(0, 32);
+}
+
+export function writeScriptOnce(batchDir: string, hash: string, source: string): void {
+  const file = path.join(batchDir, 'scripts', `${hash}.js`);
+  if (fs.existsSync(file)) return;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  // Write to a temp name first: parallel workers may race on the same script.
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  fs.writeFileSync(tmp, source);
+  fs.renameSync(tmp, file);
+}
+
+export function writeClientTest(batchDir: string, test: RawClientTest): string {
+  const file = path.join(batchDir, 'client', `${safeName(test.ref)}.json`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(test));
+  return file;
+}
+
+export function readClientTests(batchDir: string): RawClientTest[] {
+  const dir = path.join(batchDir, 'client');
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')).sort();
+  } catch {
+    return [];
+  }
+  const out: RawClientTest[] = [];
+  for (const n of names) {
+    try {
+      out.push(JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8')));
+    } catch {
+      // A half-written file from a killed worker: skip it rather than fail the whole upload.
+    }
+  }
+  return out;
+}
+
+export function readScript(batchDir: string, hash: string): string | undefined {
+  try {
+    return fs.readFileSync(path.join(batchDir, 'scripts', `${hash}.js`), 'utf8');
+  } catch {
+    return undefined;
+  }
+}

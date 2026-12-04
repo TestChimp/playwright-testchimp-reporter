@@ -331,6 +331,26 @@ export class TestChimpApiClient {
     }
   }
 
+  // ---- Code change coverage (see plans/code-coverage.md). Callers decide how to handle failures. ----
+
+  async codeCoverageBatchOpen(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const r = await this.client.post('/api/coverage/batch_open', body, { timeout: this.longRequestTimeoutMs });
+    return toCamelCase(r.data) as Record<string, unknown>;
+  }
+
+  async codeCoverageBatchClose(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const r = await this.client.post('/api/coverage/batch_close', body, { timeout: this.longRequestTimeoutMs });
+    return toCamelCase(r.data) as Record<string, unknown>;
+  }
+
+  async ingestCodeFunctionEvidence(body: Record<string, unknown>): Promise<void> {
+    await this.client.post('/api/ingest_code_function_evidence', body, { timeout: this.longRequestTimeoutMs });
+  }
+
+  async ingestCodeTestEvidence(body: Record<string, unknown>): Promise<void> {
+    await this.client.post('/api/ingest_code_test_evidence', body, { timeout: this.longRequestTimeoutMs });
+  }
+
   /**
    * CI suite-end: finalize batch invocation status and materialize denormalized counts.
    */

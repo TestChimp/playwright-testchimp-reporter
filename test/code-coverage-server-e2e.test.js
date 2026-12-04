@@ -16,7 +16,7 @@ const freePort = () => new Promise((res) => { const s = net.createServer().liste
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 describe('server code coverage end to end', { skip: !lib && 'code-coverage lib not available' }, () => {
-  it('collects node-inspector coverage for a batch and uploads SERVER evidence', async (t) => {
+  async function setup(t) {
     const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tc-srv-')));
     const git = (...a) => execFileSync('git', a, { cwd: repo, encoding: 'utf8' });
     fs.mkdirSync(path.join(repo, 'api/src'), { recursive: true });
@@ -26,10 +26,13 @@ describe('server code coverage end to end', { skip: !lib && 'code-coverage lib n
       'function handled(x) {',
       '  return x + 1;',
       '}',
+      'function other(x) {',
+      '  return x + 2;',
+      '}',
       'function neverCalled() {',
       '  return 2;',
       '}',
-      'http.createServer((q, r) => { r.end(String(handled(1))); }).listen(Number(process.env.PORT));',
+      'http.createServer((q, r) => { r.end(String(q.url === "/other" ? other(1) : handled(1))); }).listen(Number(process.env.PORT));',
       'module.exports = { neverCalled };',
       '',
     ].join('\n'));
@@ -54,9 +57,15 @@ describe('server code coverage end to end', { skip: !lib && 'code-coverage lib n
       ingestCodeTestEvidence: async (b) => { calls.push(['tests', b]); },
     };
     const env = { TESTCHIMP_COVERAGE_DIR: path.join(repo, '.testchimp/coverage') };
-    const session = await CodeCoverageSession.begin({ api, lib, batchId: 'srv-batch', cwd: repo, env, log: () => {} });
+    const hit = (u = '/') => fetch(`http://127.0.0.1:${port}${u}`);
+    return { repo, git, calls, api, env, hit, inspect };
+  }
+
+  it('collects node-inspector coverage for a batch and uploads SERVER evidence', async (t) => {
+    const { calls, api, env, repo, hit, inspect } = await setup(t);
+    const session = await CodeCoverageSession.begin({ api, lib, batchId: 'srv-batch', cwd: repo, env, log: console.log });
     assert.ok(session, 'session starts');
-    for (let i = 0; i < 3; i++) await fetch(`http://127.0.0.1:${port}/`);
+    for (let i = 0; i < 3; i++) await hit();
     await session.finish();
 
     const open = calls.find((c) => c[0] === 'open')[1];
@@ -68,5 +77,41 @@ describe('server code coverage end to end', { skip: !lib && 'code-coverage lib n
     assert.equal(calls.filter((c) => c[0] === 'tests').length, 0, 'server evidence has no per-test detail');
     const close = calls.find((c) => c[0] === 'close')[1];
     assert.equal(close.collectors.find((c) => c.collectorType === 'node-inspector').status, 'CODE_COLLECTOR_OK');
+  });
+
+  it('measures only the batch: work done before it opened is not counted', async (t) => {
+    const { calls, api, env, repo, hit } = await setup(t);
+    await hit('/'); // handled() runs before any batch exists
+    const session = await CodeCoverageSession.begin({ api, lib, batchId: 'srv-reset', cwd: repo, env, log: () => {} });
+    await hit('/other');
+    await session.finish();
+    const evidence = calls.filter((c) => c[0] === 'evidence').flatMap((c) => c[1].evidence);
+    const covered = evidence.filter((e) => e.coveredRelLines.length > 0);
+    assert.equal(covered.length, 1, 'only other() ran during the batch');
+  });
+
+  it('marks the collector INVALID_SHA when the checked-out commit changes during the run', async (t) => {
+    const { calls, api, env, repo, hit, git } = await setup(t);
+    const session = await CodeCoverageSession.begin({ api, lib, batchId: 'srv-sha', cwd: repo, env, log: () => {} });
+    await hit();
+    fs.appendFileSync(path.join(repo, 'api/src/server.js'), '// later\n');
+    git('commit', '-q', '-am', 'moved on');
+    await session.finish();
+    assert.equal(calls.filter((c) => c[0] === 'evidence').length, 0, 'nothing is uploaded for a mismatched build');
+    const close = calls.find((c) => c[0] === 'close')[1];
+    assert.equal(close.collectors.find((c) => c.collectorType === 'node-inspector').status, 'CODE_COLLECTOR_INVALID_SHA');
+  });
+
+  it('rejects coverage from a server running older code than HEAD (stale process)', async (t) => {
+    const { calls, api, env, repo, hit, git } = await setup(t);
+    // The server started on the first commit; a newer commit exists by the time the batch opens.
+    fs.appendFileSync(path.join(repo, 'api/src/server.js'), '// newer\n');
+    git('commit', '-q', '-am', 'newer');
+    const session = await CodeCoverageSession.begin({ api, lib, batchId: 'srv-stale', cwd: repo, env, log: console.log });
+    await hit();
+    await session.finish();
+    assert.equal(calls.filter((c) => c[0] === 'evidence').length, 0);
+    const close = calls.find((c) => c[0] === 'close')[1];
+    assert.equal(close.collectors.find((c) => c.collectorType === 'node-inspector').status, 'CODE_COLLECTOR_INVALID_SHA');
   });
 });

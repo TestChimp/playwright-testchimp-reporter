@@ -74,11 +74,34 @@ export const MAX_TESTS_PER_CHUNK = 400;
 export const MAX_EVIDENCE_ROWS_PER_CHUNK = 2000;
 const SHA_RE = /^[0-9a-f]{7,64}$/;
 
+const SERVER_START_MS = 20_000;
+const SERVER_COLLECT_MS = 90_000;
+const API_CALL_MS = 30_000;
+const GIT_FETCH_MS = 70_000;
+
+/** The commit a server collector says it runs: HEAD by default, else from env or url. */
+async function resolveServerSha(sv: ServerCollector, head: string, env: NodeJS.ProcessEnv, ctx: SessionContext): Promise<string | undefined> {
+  const spec = sv.buildSha ?? { from: 'head' };
+  if (spec.from === 'env') return (env[spec.var ?? ''] || '').trim() || undefined;
+  if (spec.from === 'url') {
+    try {
+      const text = await withTimeout((ctx.fetchText ?? defaultFetchText)(spec.url!), 10_000, 'build sha url');
+      if (!text) return undefined;
+      let v: any = JSON.parse(text);
+      for (const part of (spec.jsonPath ?? '').split('.').filter(Boolean)) v = v?.[part];
+      return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return head;
+}
+
 async function withRetry<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
   let last: unknown;
   for (let i = 0; i < attempts; i++) {
     try {
-      return await fn();
+      return await withTimeout(fn(), API_CALL_MS, 'request');
     } catch (e) {
       last = e;
       await new Promise((r) => setTimeout(r, 300 * (i + 1)));
@@ -142,6 +165,7 @@ type CollectorStatus =
   | 'CODE_COLLECTOR_OK'
   | 'CODE_COLLECTOR_PENDING'
   | 'CODE_COLLECTOR_NOT_COLLECTED'
+  | 'CODE_COLLECTOR_INVALID_SHA'
   | 'CODE_COLLECTOR_UNRESOLVED'
   | 'CODE_COLLECTOR_DIRTY';
 
@@ -155,6 +179,7 @@ export class CodeCoverageSession {
     private readonly headSha: string,
     private readonly servers: ServerCollector[] = [],
     private readonly serverStartFailed: Set<string> = new Set(),
+    private readonly startShas: Map<string, string | undefined> = new Map(),
   ) {}
 
   private log(line: string) {
@@ -197,6 +222,7 @@ export class CodeCoverageSession {
     const repoFiles = new Set<string>((await repo.lsTree(head)).keys());
     const servers = createServerCollectors(config.components as any[], {
       lib: ctx.lib as any, repoRoot: repo.root, repoFiles, batchId: ctx.batchId, env: env0, cwd: ctx.cwd ?? process.cwd(),
+      shared: /^(1|true)$/i.test((env0.TESTCHIMP_COVERAGE_SHARED || '').trim()),
     });
     if (!components.length && !servers.length) {
       warn('no component has a collector in .testchimp/coverage.json');
@@ -241,16 +267,19 @@ export class CodeCoverageSession {
     }
     // Counters are zeroed only after the batch is open, so a batch that fails to open never disturbs a running server.
     const failed = new Set<string>();
+    const startShas = new Map<string, string | undefined>();
     for (const sv of servers) {
       if (dirty.has(sv.component)) continue;
       try {
-        await sv.start();
+        // The commit the server is running is read before its counters are zeroed, and again before they are read.
+        startShas.set(sv.key, await resolveServerSha(sv, head, env0, ctx));
+        await withTimeout(sv.start(), SERVER_START_MS, `${sv.type} start`);
       } catch (e) {
         failed.add(sv.key);
         log(`[TestChimp] code coverage: ${sv.type} for ${sv.component} could not start (${(e as Error).message}); it will be reported as not collected.`);
       }
     }
-    return new CodeCoverageSession(ctx, repo, config, components, dirty, head, servers, failed);
+    return new CodeCoverageSession(ctx, repo, config, components, dirty, head, servers, failed, startShas);
   }
 
   private async resolveBuildSha(c: BrowserComponent, tests: RawClientTest[]): Promise<string | undefined> {
@@ -305,8 +334,15 @@ export class CodeCoverageSession {
   async finish(): Promise<void> {
     const lib = this.ctx.lib;
     const results = new Map<string, { status: CollectorStatus; buildSha: string }>();
+    const batchDir = batchRawDir(this.ctx.batchId, this.ctx.env ?? process.env, this.ctx.cwd ?? process.cwd());
+    // Server counters are read first: they keep accumulating whatever else hits the server while we convert and upload.
+    let serverUnits: { units: UnitEvidence[]; sha: string }[] = [];
     try {
-      const batchDir = batchRawDir(this.ctx.batchId, this.ctx.env ?? process.env, this.ctx.cwd ?? process.cwd());
+      serverUnits = await this.collectServers(batchDir, results);
+    } catch (e) {
+      this.log(`code coverage: server collectors failed (${(e as Error).message}).`);
+    }
+    try {
       const tests = readClientTests(batchDir);
       const shas = new Map<string, string>();
       for (const c of this.components) {
@@ -328,7 +364,6 @@ export class CodeCoverageSession {
         shas.set(c.name, sha);
         results.set(`${c.name}|browser`, { status: 'CODE_COLLECTOR_OK', buildSha: sha });
       }
-      const serverUnits = await this.collectServers(batchDir, results);
       if (shas.size || serverUnits.length) {
         const clientCount = await this.uploadEvidence(batchDir, tests, shas, serverUnits);
         if (shas.size && clientCount === 0) {
@@ -378,21 +413,40 @@ export class CodeCoverageSession {
         continue;
       }
       try {
-        const r = await sv.collect();
+        const r = await withTimeout(sv.collect(), SERVER_COLLECT_MS, `${sv.type} read`);
         if (r.status === 'PENDING') {
           results.set(sv.key, { status: 'CODE_COLLECTOR_PENDING', buildSha: this.headSha });
           this.log(`code coverage: ${sv.component} (${sv.type}) is collected after the server stops: run "testchimp coverage collect --batch ${this.ctx.batchId}".`);
           continue;
         }
-        const spec = sv.buildSha ?? { from: 'head' };
-        let wanted: string | undefined = this.headSha;
-        if (spec.from === 'env') wanted = (env[spec.var ?? ''] || '').trim() || undefined;
-        else if (spec.from === 'url') wanted = await this.resolveBuildSha({ name: sv.component, sourceRoots: [], buildSha: spec }, []);
+        // Same question as at start: if the answer changed, the counters belong to a different build.
+        const nowHead = sv.buildSha?.from === undefined || sv.buildSha.from === 'head' ? ((await this.repo.resolveCommit('HEAD')) ?? this.headSha) : this.headSha;
+        const wanted = await resolveServerSha(sv, nowHead, env, this.ctx);
+        const startWanted = this.startShas.get(sv.key);
         const sha = wanted ? await this.fullSha(wanted) : undefined;
+        const startSha = startWanted ? await this.fullSha(startWanted) : undefined;
+        if (sha && startSha !== sha) {
+          results.set(sv.key, { status: 'CODE_COLLECTOR_INVALID_SHA', buildSha: sha });
+          this.log(`code coverage: ${sv.component} (${sv.type}) was running ${startSha ? startSha.slice(0, 8) : 'an unknown build'} at the start and ${sha.slice(0, 8)} at the end; its coverage is not used.`);
+          continue;
+        }
         if (!sha) {
           results.set(sv.key, { status: 'CODE_COLLECTOR_UNRESOLVED', buildSha: '' });
           this.log(`code coverage: cannot resolve the build commit for ${sv.component} (${sv.type}); raw files are kept under ${batchDir}.`);
           continue;
+        }
+        // Unbundled files must be byte-identical to the commit we attribute them to.
+        if (r.liveBlobs?.size) {
+          const tree: Map<string, string> = await this.repo.lsTree(sha);
+          let dropped = 0;
+          for (const [p, blob] of r.liveBlobs) {
+            if (tree.get(p) !== blob && r.cov.delete(p)) dropped++;
+          }
+          if (dropped) this.log(`code coverage: ${sv.component}: ${dropped} file(s) running on the server differ from commit ${sha.slice(0, 8)} and were ignored.`);
+          if (dropped && !r.cov.size) {
+            results.set(sv.key, { status: 'CODE_COLLECTOR_INVALID_SHA', buildSha: sha });
+            continue;
+          }
         }
         const paths = [...r.cov.keys()].filter((p) => scope(p)?.component.name === sv.component);
         const inventory = await lib.inventoryAtCommit(this.repo, sha, { paths, scope, cache: new lib.FileInventoryCache() });
@@ -406,7 +460,8 @@ export class CodeCoverageSession {
         out.push({ units: mine, sha });
         results.set(sv.key, { status: 'CODE_COLLECTOR_OK', buildSha: sha });
       } catch (e) {
-        results.set(sv.key, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: '' });
+        const stale = (e as Error)?.constructor?.name === 'StaleClassesError';
+        results.set(sv.key, { status: stale ? 'CODE_COLLECTOR_INVALID_SHA' : 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: stale ? this.headSha : '' });
         this.log(`code coverage: ${sv.component} (${sv.type}) could not be read (${(e as Error).message}).`);
       }
     }
@@ -425,7 +480,7 @@ export class CodeCoverageSession {
     try {
       const r = ref.trim();
       let sha: string | null = await this.repo.resolveCommit(r);
-      if (!sha && /^[0-9a-fA-F]{7,40}$/.test(r) && (await this.repo.ensureCommit(r))) sha = await this.repo.resolveCommit(r);
+      if (!sha && /^[0-9a-fA-F]{7,40}$/.test(r) && (await withTimeout(this.repo.ensureCommit(r), GIT_FETCH_MS, 'git fetch'))) sha = await this.repo.resolveCommit(r);
       sha = sha ? sha.toLowerCase() : null;
       return sha && SHA_RE.test(sha) ? sha : undefined;
     } catch {

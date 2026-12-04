@@ -7,9 +7,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { batchRawDir, readClientTests, readScript, type RawClientTest } from './raw';
+import { createServerCollectors, type ServerCollector, type ServerLib } from './server-collectors';
 
 /** The slice of `@testchimp/code-coverage` this module uses, so tests can inject it. */
-export interface CoverageLib {
+export interface CoverageLib extends Partial<ServerLib> {
   GitRepo: { open(cwd?: string): Promise<any> };
   loadCodeCoverageConfig(root: string, file?: string): any | null;
   makeScope(components: any[], opts?: { useDefaultExcludes?: boolean }): (p: string) => any;
@@ -139,6 +140,7 @@ interface BrowserComponent {
 
 type CollectorStatus =
   | 'CODE_COLLECTOR_OK'
+  | 'CODE_COLLECTOR_PENDING'
   | 'CODE_COLLECTOR_NOT_COLLECTED'
   | 'CODE_COLLECTOR_UNRESOLVED'
   | 'CODE_COLLECTOR_DIRTY';
@@ -151,6 +153,8 @@ export class CodeCoverageSession {
     private readonly components: BrowserComponent[],
     private readonly dirtyComponents: Set<string>,
     private readonly headSha: string,
+    private readonly servers: ServerCollector[] = [],
+    private readonly serverStartFailed: Set<string> = new Set(),
   ) {}
 
   private log(line: string) {
@@ -184,17 +188,28 @@ export class CodeCoverageSession {
       const b = (c.collectors ?? []).find((x: any) => x.type === 'browser');
       if (b) components.push({ name: c.name, sourceRoots: c.sourceRoots, buildSha: b.buildSha, sourceMaps: b.sourceMaps });
     }
-    if (!components.length) {
-      warn('no component has a "browser" collector in .testchimp/coverage.json');
-      return null;
-    }
     const head: string | null = await repo.resolveCommit('HEAD');
     if (!head) {
       warn('the repository has no commits');
       return null;
     }
+    const env0 = ctx.env ?? process.env;
+    const repoFiles = new Set<string>((await repo.lsTree(head)).keys());
+    const servers = createServerCollectors(config.components as any[], {
+      lib: ctx.lib as any, repoRoot: repo.root, repoFiles, batchId: ctx.batchId, env: env0, cwd: ctx.cwd ?? process.cwd(),
+    });
+    if (!components.length && !servers.length) {
+      warn('no component has a collector in .testchimp/coverage.json');
+      return null;
+    }
+    const serverRoots = new Map<string, string[]>(
+      (config.components as any[]).map((c) => [c.name, c.sourceRoots as string[]]),
+    );
     const dirty = new Set<string>();
-    for (const c of components) {
+    for (const c of [
+      ...components,
+      ...servers.map((sv) => ({ name: sv.component, sourceRoots: serverRoots.get(sv.component) ?? [], buildSha: sv.buildSha })),
+    ]) {
       const fromHead = !c.buildSha || c.buildSha.from === 'head';
       // TestChimp's own scratch files must not make a clean tree look dirty.
       const specs = [...c.sourceRoots.map((r) => r || '.'), ':(exclude).testchimp', ':(exclude).testchimp-batch-invocation-id'];
@@ -206,7 +221,10 @@ export class CodeCoverageSession {
         batchInvocationId: ctx.batchId,
         environment: ctx.environment || '',
         branch: ctx.branch || '',
-        collectors: components.map((c) => ({ componentName: c.name, collectorType: 'browser', endpoint: '', resetCapable: false })),
+        collectors: [
+          ...components.map((c) => ({ componentName: c.name, collectorType: 'browser', endpoint: '', resetCapable: false })),
+          ...servers.map((sv) => ({ componentName: sv.component, collectorType: sv.type, endpoint: sv.endpoint, resetCapable: sv.resetCapable })),
+        ],
         shared: /^(1|true)$/i.test((env.TESTCHIMP_COVERAGE_SHARED || '').trim()),
         dirtySource: dirty.size > 0,
         pluginVersion: ctx.pluginVersion || '',
@@ -221,7 +239,18 @@ export class CodeCoverageSession {
       warn(`could not open the batch (${(e as Error).message})`);
       return null;
     }
-    return new CodeCoverageSession(ctx, repo, config, components, dirty, head);
+    // Counters are zeroed only after the batch is open, so a batch that fails to open never disturbs a running server.
+    const failed = new Set<string>();
+    for (const sv of servers) {
+      if (dirty.has(sv.component)) continue;
+      try {
+        await sv.start();
+      } catch (e) {
+        failed.add(sv.key);
+        log(`[TestChimp] code coverage: ${sv.type} for ${sv.component} could not start (${(e as Error).message}); it will be reported as not collected.`);
+      }
+    }
+    return new CodeCoverageSession(ctx, repo, config, components, dirty, head, servers, failed);
   }
 
   private async resolveBuildSha(c: BrowserComponent, tests: RawClientTest[]): Promise<string | undefined> {
@@ -282,41 +311,45 @@ export class CodeCoverageSession {
       const shas = new Map<string, string>();
       for (const c of this.components) {
         if (this.dirtyComponents.has(c.name)) {
-          results.set(c.name, { status: 'CODE_COLLECTOR_DIRTY', buildSha: this.headSha });
+          results.set(`${c.name}|browser`, { status: 'CODE_COLLECTOR_DIRTY', buildSha: this.headSha });
           continue;
         }
         if (!tests.length) {
-          results.set(c.name, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: '' });
+          results.set(`${c.name}|browser`, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: '' });
           continue;
         }
         const wanted = await this.resolveBuildSha(c, tests);
         const sha = wanted ? await this.fullSha(wanted) : undefined;
         if (!sha) {
-          results.set(c.name, { status: 'CODE_COLLECTOR_UNRESOLVED', buildSha: '' });
+          results.set(`${c.name}|browser`, { status: 'CODE_COLLECTOR_UNRESOLVED', buildSha: '' });
           this.log(`code coverage: cannot resolve the build commit for ${c.name}${wanted ? ` (${wanted.slice(0, 40)})` : ''}; raw files are kept under ${batchDir}.`);
           continue;
         }
         shas.set(c.name, sha);
-        results.set(c.name, { status: 'CODE_COLLECTOR_OK', buildSha: sha });
+        results.set(`${c.name}|browser`, { status: 'CODE_COLLECTOR_OK', buildSha: sha });
       }
-      if (shas.size) {
-        const uploaded = await this.uploadEvidence(batchDir, tests, shas);
-        if (uploaded === 0) {
-          for (const name of shas.keys()) results.set(name, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: shas.get(name)! });
+      const serverUnits = await this.collectServers(batchDir, results);
+      if (shas.size || serverUnits.length) {
+        const clientCount = await this.uploadEvidence(batchDir, tests, shas, serverUnits);
+        if (shas.size && clientCount === 0) {
+          for (const name of shas.keys()) results.set(`${name}|browser`, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: shas.get(name)! });
         }
       }
     } catch (e) {
       this.log(`code coverage: evidence upload failed (${(e as Error).message}); tests are unaffected.`);
-      for (const c of this.components) if (results.get(c.name)?.status === 'CODE_COLLECTOR_OK') results.set(c.name, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: '' });
+      for (const [k, v] of results) if (v.status === 'CODE_COLLECTOR_OK') results.set(k, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: '' });
     }
     try {
       await withRetry(() => this.ctx.api.codeCoverageBatchClose({
         batchInvocationId: this.ctx.batchId,
-        collectors: this.components.map((c) => ({
-          componentName: c.name,
-          collectorType: 'browser',
-          status: results.get(c.name)?.status ?? 'CODE_COLLECTOR_NOT_COLLECTED',
-          buildSha: results.get(c.name)?.buildSha ?? '',
+        collectors: [
+          ...this.components.map((c) => ({ componentName: c.name, collectorType: 'browser', key: `${c.name}|browser` })),
+          ...this.servers.map((sv) => ({ componentName: sv.component, collectorType: sv.type, key: sv.key })),
+        ].map((c) => ({
+          componentName: c.componentName,
+          collectorType: c.collectorType,
+          status: results.get(c.key)?.status ?? 'CODE_COLLECTOR_NOT_COLLECTED',
+          buildSha: results.get(c.key)?.buildSha ?? '',
         })),
         closedAtMillis: Date.now(),
       }));
@@ -324,6 +357,67 @@ export class CodeCoverageSession {
       this.log(`code coverage: could not close the batch (${(e as Error).message}).`);
     }
     void lib;
+  }
+
+  /** Read every started server collector; returns evidence units tagged with the commit they were measured at. */
+  private async collectServers(
+    batchDir: string,
+    results: Map<string, { status: CollectorStatus; buildSha: string }>,
+  ): Promise<{ units: UnitEvidence[]; sha: string }[]> {
+    const lib = this.ctx.lib;
+    const env = this.ctx.env ?? process.env;
+    const out: { units: UnitEvidence[]; sha: string }[] = [];
+    const scope = this.scope();
+    for (const sv of this.servers) {
+      if (this.dirtyComponents.has(sv.component)) {
+        results.set(sv.key, { status: 'CODE_COLLECTOR_DIRTY', buildSha: this.headSha });
+        continue;
+      }
+      if (this.serverStartFailed.has(sv.key)) {
+        results.set(sv.key, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: '' });
+        continue;
+      }
+      try {
+        const r = await sv.collect();
+        if (r.status === 'PENDING') {
+          results.set(sv.key, { status: 'CODE_COLLECTOR_PENDING', buildSha: this.headSha });
+          this.log(`code coverage: ${sv.component} (${sv.type}) is collected after the server stops: run "testchimp coverage collect --batch ${this.ctx.batchId}".`);
+          continue;
+        }
+        const spec = sv.buildSha ?? { from: 'head' };
+        let wanted: string | undefined = this.headSha;
+        if (spec.from === 'env') wanted = (env[spec.var ?? ''] || '').trim() || undefined;
+        else if (spec.from === 'url') wanted = await this.resolveBuildSha({ name: sv.component, sourceRoots: [], buildSha: spec }, []);
+        const sha = wanted ? await this.fullSha(wanted) : undefined;
+        if (!sha) {
+          results.set(sv.key, { status: 'CODE_COLLECTOR_UNRESOLVED', buildSha: '' });
+          this.log(`code coverage: cannot resolve the build commit for ${sv.component} (${sv.type}); raw files are kept under ${batchDir}.`);
+          continue;
+        }
+        const paths = [...r.cov.keys()].filter((p) => scope(p)?.component.name === sv.component);
+        const inventory = await lib.inventoryAtCommit(this.repo, sha, { paths, scope, cache: new lib.FileInventoryCache() });
+        const { units } = lib.buildEvidence(inventory.values(), r.cov, 'SERVER');
+        const mine = units.filter((u) => u.componentName === sv.component);
+        if (!mine.length) {
+          results.set(sv.key, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: sha });
+          this.log(`code coverage: ${sv.component} (${sv.type}) mapped no repo functions (check sourceRoots${sv.type === 'jacoco-tcp' ? ' and classesDir' : ''}).`);
+          continue;
+        }
+        out.push({ units: mine, sha });
+        results.set(sv.key, { status: 'CODE_COLLECTOR_OK', buildSha: sha });
+      } catch (e) {
+        results.set(sv.key, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: '' });
+        this.log(`code coverage: ${sv.component} (${sv.type}) could not be read (${(e as Error).message}).`);
+      }
+    }
+    return out;
+  }
+
+  private scope(): (p: string) => any {
+    return this.ctx.lib.makeScope(
+      this.config.components.map((c: any) => ({ name: c.name, sourceRoots: c.sourceRoots, exclude: c.exclude ?? [] })),
+      { useDefaultExcludes: this.config.useDefaultExcludes },
+    );
   }
 
   /** A lowercase full SHA that exists locally (fetching it if needed), or undefined. */
@@ -339,15 +433,17 @@ export class CodeCoverageSession {
     }
   }
 
-  private async uploadEvidence(batchDir: string, tests: RawClientTest[], shas: Map<string, string>): Promise<number> {
+  private async uploadEvidence(
+    batchDir: string,
+    tests: RawClientTest[],
+    shas: Map<string, string>,
+    serverUnits: { units: UnitEvidence[]; sha: string }[] = [],
+  ): Promise<number> {
     const lib = this.ctx.lib;
     const io = this.ioFor();
     const repoRoot: string = this.repo.root;
 
-    const scope = lib.makeScope(
-      this.config.components.map((c: any) => ({ name: c.name, sourceRoots: c.sourceRoots, exclude: c.exclude ?? [] })),
-      { useDefaultExcludes: this.config.useDefaultExcludes },
-    );
+    const scope = this.scope();
     const tree: Map<string, string> = await this.repo.lsTree(this.headSha);
     const byUrl = makeUrlPathResolver(tree.keys(), (p) => !!scope(p));
     // 1. Raw V8 -> repo line coverage, per test (snapshots of a test are unioned).
@@ -386,12 +482,13 @@ export class CodeCoverageSession {
         const { units } = lib.buildEvidence(inventory.values(), cov, 'CLIENT');
         if (!units.length) continue;
         (unitsByTest.get(ref) ?? unitsByTest.set(ref, []).get(ref)!).push(...units);
-        for (const u of units) buildShaOf.set(u.functionId, sha);
+        for (const u of units) buildShaOf.set(`${u.functionId}|CLIENT`, sha);
       }
     }
 
     // 3. Batch-level evidence (union over tests), uploaded in chunks.
-    const merged = lib.mergeEvidence([...unitsByTest.values()].flat());
+    for (const { units, sha } of serverUnits) for (const u of units) buildShaOf.set(`${u.functionId}|SERVER`, sha);
+    const merged = lib.mergeEvidence([...unitsByTest.values()].flat().concat(serverUnits.flatMap((x) => x.units)));
     if (!merged.length) {
       this.log('code coverage: no repo functions were covered (check source maps and sourceRoots).');
       return 0;
@@ -406,9 +503,9 @@ export class CodeCoverageSession {
         evidence: chunk.map((u) => ({
           functionId: u.functionId,
           bodyHash: u.bodyHash,
-          side: 'CODE_SIDE_CLIENT',
+          side: u.side === 'SERVER' ? 'CODE_SIDE_SERVER' : 'CODE_SIDE_CLIENT',
           componentName: u.componentName,
-          buildSha: buildShaOf.get(u.functionId) ?? '',
+          buildSha: buildShaOf.get(`${u.functionId}|${u.side}`) ?? '',
           executableRelLines: u.executableRelLines,
           coveredRelLines: u.coveredRelLines,
         })),
@@ -420,10 +517,11 @@ export class CodeCoverageSession {
     for (const [ref, units] of unitsByTest) {
       coveredByTest.set(ref, new Set(units.filter((u) => u.coveredRelLines.length > 0).map((u) => u.functionId)));
     }
-    const { functionIds, tests: bitsets } = lib.buildTestBitsets(merged.map((u) => u.functionId), coveredByTest);
+    const clientMerged = merged.filter((u) => u.side === 'CLIENT');
+    const { functionIds, tests: bitsets } = lib.buildTestBitsets(clientMerged.map((u) => u.functionId), coveredByTest);
     if (functionIds.length * 36 > MAX_CHUNK_BYTES) {
       this.log('code coverage: too many functions for per-test evidence in one request; skipping per-test detail.');
-      return merged.length;
+      return clientMerged.length;
     }
     const testChunks = chunkTests(Object.entries(bitsets).map(([ref, b]) => ({ testExecutionRef: ref, coveredBitset: b })));
     for (const [i, chunk] of testChunks.entries()) {
@@ -435,7 +533,7 @@ export class CodeCoverageSession {
         tests: chunk,
       }));
     }
-    return merged.length;
+    return clientMerged.length;
   }
 }
 

@@ -1,0 +1,72 @@
+// Real Node inspector + real @testchimp/code-coverage. Skipped when the lib is unavailable.
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const net = require('net');
+const { execFileSync, spawn } = require('child_process');
+
+const libDir = process.env.TESTCHIMP_CODE_COVERAGE_LIB_DIR || path.join(__dirname, '..', '..', 'testchimp-code-coverage');
+let lib;
+try { lib = require(path.join(libDir, 'dist', 'index.cjs')); } catch { lib = undefined; }
+const { CodeCoverageSession } = require('../dist/code-coverage/session.js');
+
+const freePort = () => new Promise((res) => { const s = net.createServer().listen(0, () => { const p = s.address().port; s.close(() => res(p)); }); });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+describe('server code coverage end to end', { skip: !lib && 'code-coverage lib not available' }, () => {
+  it('collects node-inspector coverage for a batch and uploads SERVER evidence', async (t) => {
+    const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tc-srv-')));
+    const git = (...a) => execFileSync('git', a, { cwd: repo, encoding: 'utf8' });
+    fs.mkdirSync(path.join(repo, 'api/src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.testchimp'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'api/src/server.js'), [
+      "const http = require('http');",
+      'function handled(x) {',
+      '  return x + 1;',
+      '}',
+      'function neverCalled() {',
+      '  return 2;',
+      '}',
+      'http.createServer((q, r) => { r.end(String(handled(1))); }).listen(Number(process.env.PORT));',
+      'module.exports = { neverCalled };',
+      '',
+    ].join('\n'));
+    const port = await freePort();
+    const inspect = await freePort();
+    fs.writeFileSync(path.join(repo, '.testchimp/coverage.json'), JSON.stringify({
+      schemaVersion: 1,
+      components: [{ name: 'api', sourceRoots: ['api/src'], collectors: [{ type: 'node-inspector', endpoints: [`127.0.0.1:${inspect}`] }] }],
+    }));
+    git('init', '-q'); git('config', 'user.email', 't@t'); git('config', 'user.name', 't');
+    git('add', '-A'); git('commit', '-q', '-m', 'init');
+
+    const child = spawn(process.execPath, [`--inspect=127.0.0.1:${inspect}`, path.join(repo, 'api/src/server.js')], { env: { ...process.env, PORT: String(port) }, stdio: 'ignore' });
+    t.after(() => child.kill());
+    for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${port}/`); break; } catch { await sleep(100); } }
+
+    const calls = [];
+    const api = {
+      codeCoverageBatchOpen: async (b) => { calls.push(['open', b]); return {}; },
+      codeCoverageBatchClose: async (b) => { calls.push(['close', b]); return {}; },
+      ingestCodeFunctionEvidence: async (b) => { calls.push(['evidence', b]); },
+      ingestCodeTestEvidence: async (b) => { calls.push(['tests', b]); },
+    };
+    const env = { TESTCHIMP_COVERAGE_DIR: path.join(repo, '.testchimp/coverage') };
+    const session = await CodeCoverageSession.begin({ api, lib, batchId: 'srv-batch', cwd: repo, env, log: () => {} });
+    assert.ok(session, 'session starts');
+    for (let i = 0; i < 3; i++) await fetch(`http://127.0.0.1:${port}/`);
+    await session.finish();
+
+    const open = calls.find((c) => c[0] === 'open')[1];
+    assert.ok(open.collectors.some((c) => c.collectorType === 'node-inspector' && c.endpoint === `127.0.0.1:${inspect}` && c.resetCapable));
+    const evidence = calls.filter((c) => c[0] === 'evidence').flatMap((c) => c[1].evidence);
+    assert.ok(evidence.length >= 1, 'handled() has evidence');
+    assert.ok(evidence.every((e) => e.side === 'CODE_SIDE_SERVER' && e.componentName === 'api' && /^[0-9a-f]{40}$/.test(e.buildSha)));
+    assert.ok(evidence.some((e) => e.coveredRelLines.length > 0));
+    assert.equal(calls.filter((c) => c[0] === 'tests').length, 0, 'server evidence has no per-test detail');
+    const close = calls.find((c) => c[0] === 'close')[1];
+    assert.equal(close.collectors.find((c) => c.collectorType === 'node-inspector').status, 'CODE_COLLECTOR_OK');
+  });
+});

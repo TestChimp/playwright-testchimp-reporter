@@ -67,12 +67,16 @@ describe('client code coverage end to end', { skip: !lib && 'code-coverage lib o
 
     const page = await browser.newPage();
     const cdp = await page.context().newCDPSession(page);
-    const rec = new PageCoverageRecorder(cdp, { onSource: (h, s) => raw.writeScriptOnce(batchDir, h, s) });
+    const rec = new PageCoverageRecorder(cdp, {
+      pollMs: 0,
+      onSource: (h, s) => raw.writeScriptOnce(batchDir, h, s),
+      onInventory: (h, s) => raw.writeInventoryOnce(batchDir, h, s),
+    });
     await rec.start();
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
     await page.waitForTimeout(300);
-    const snapshots = await rec.stop();
-    raw.writeClientTest(batchDir, { ref: 'test1_attempt_0', testId: 'test1', retry: 0, title: 'x', snapshots });
+    const { seen, hits } = await rec.stop();
+    raw.writeClientTest(batchDir, { ref: 'test1_attempt_0', testId: 'test1', retry: 0, title: 'x', seen, hits });
 
     await session.finish();
 

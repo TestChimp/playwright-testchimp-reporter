@@ -2,8 +2,9 @@
  * On-disk layout for client-side code coverage. The fixture (in test workers) writes it and the reporter
  * (in the main process) reads it, so the two never share memory:
  *
- *   <dir>/raw/<batch>/client/<ref>.json    one file per test attempt
- *   <dir>/raw/<batch>/scripts/<hash>.js    script sources, deduplicated by content hash
+ *   <dir>/raw/<batch>/client/<ref>.json       hit-only per test attempt (seen + hits)
+ *   <dir>/raw/<batch>/scripts/<hash>.js       script sources, deduplicated by content hash
+ *   <dir>/raw/<batch>/inventory/<hash>.json   full V8 function list, once per script hash per batch
  *
  * Nothing here leaves the machine: the reporter turns it into hashes, signatures and line numbers.
  */
@@ -23,7 +24,7 @@ export interface RawScript {
   functions: V8FunctionCoverage[];
 }
 
-/** One `Profiler.takePreciseCoverage` result. Snapshots of a test are unioned when converted. */
+/** @deprecated Legacy poller shape; finish() still accepts it for older raw dirs. */
 export interface RawSnapshot {
   scripts: RawScript[];
 }
@@ -35,7 +36,12 @@ export interface RawClientTest {
   title: string;
   /** Value of `<meta name="testchimp-build-sha">`, when the app has one. */
   metaBuildSha?: string;
-  snapshots: RawSnapshot[];
+  /** Source hashes observed during the test (inventory files under inventory/). */
+  seen?: string[];
+  /** Merged count>0 V8 functions for the test. */
+  hits?: RawScript[];
+  /** Legacy full snapshots; prefer seen+hits. */
+  snapshots?: RawSnapshot[];
 }
 
 export function isCodeCoverageEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -45,6 +51,14 @@ export function isCodeCoverageEnabled(env: NodeJS.ProcessEnv = process.env): boo
 /** Set by the reporter once the batch is open, so workers only record when something will upload it. */
 export function isCodeCoverageActive(env: NodeJS.ProcessEnv = process.env): boolean {
   return isCodeCoverageEnabled(env) && /^(1|true)$/i.test((env.TESTCHIMP_CODE_COVERAGE_ACTIVE || '').trim());
+}
+
+/** Optional safety-net poll interval (ms). Unset or 0 = CDP nav flush + wraps only. */
+export function coveragePollMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = (env.TESTCHIMP_COVERAGE_POLL_MS || '').trim();
+  if (!raw) return 0;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
 }
 
 export function coverageDir(env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): string {
@@ -63,14 +77,37 @@ export function hashSource(source: string): string {
   return crypto.createHash('sha256').update(source).digest('hex').slice(0, 32);
 }
 
-export function writeScriptOnce(batchDir: string, hash: string, source: string): void {
-  const file = path.join(batchDir, 'scripts', `${hash}.js`);
+function writeOnceAtomic(file: string, contents: string | Buffer): void {
   if (fs.existsSync(file)) return;
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  // Write to a temp name first: parallel workers may race on the same script.
   const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
-  fs.writeFileSync(tmp, source);
-  fs.renameSync(tmp, file);
+  fs.writeFileSync(tmp, contents);
+  try {
+    fs.renameSync(tmp, file);
+  } catch {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+export function writeScriptOnce(batchDir: string, hash: string, source: string): void {
+  writeOnceAtomic(path.join(batchDir, 'scripts', `${hash}.js`), source);
+}
+
+/** Full V8 inventory for a script hash (write-once per batch). */
+export function writeInventoryOnce(batchDir: string, hash: string, script: RawScript): void {
+  writeOnceAtomic(path.join(batchDir, 'inventory', `${hash}.json`), JSON.stringify(script));
+}
+
+export function readInventory(batchDir: string, hash: string): RawScript | undefined {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(batchDir, 'inventory', `${hash}.json`), 'utf8'));
+  } catch {
+    return undefined;
+  }
 }
 
 export function writeClientTest(batchDir: string, test: RawClientTest): string {
@@ -80,23 +117,99 @@ export function writeClientTest(batchDir: string, test: RawClientTest): string {
   return file;
 }
 
-export function readClientTests(batchDir: string): RawClientTest[] {
+export function listClientTestFiles(batchDir: string): string[] {
   const dir = path.join(batchDir, 'client');
-  let names: string[] = [];
   try {
-    names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')).sort();
+    return fs
+      .readdirSync(dir)
+      .filter((n) => n.endsWith('.json'))
+      .sort()
+      .map((n) => path.join(dir, n));
   } catch {
     return [];
   }
+}
+
+export function readClientTestFile(file: string): RawClientTest | undefined {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
+/** Loads every client test into memory. Prefer {@link listClientTestFiles} + {@link readClientTestFile} for finish(). */
+export function readClientTests(batchDir: string): RawClientTest[] {
   const out: RawClientTest[] = [];
-  for (const n of names) {
-    try {
-      out.push(JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8')));
-    } catch {
-      // A half-written file from a killed worker: skip it rather than fail the whole upload.
-    }
+  for (const f of listClientTestFiles(batchDir)) {
+    const t = readClientTestFile(f);
+    if (t) out.push(t);
   }
   return out;
+}
+
+/**
+ * Scripts to feed v8ToLines for one test: inventory (full) for each seen hash, overlaid with hit counts.
+ * Falls back to legacy snapshots[] when present without seen/hits.
+ */
+export function scriptsForTest(batchDir: string, test: RawClientTest): RawScript[] {
+  if (test.hits || test.seen) {
+    const byHash = new Map<string, RawScript>();
+    for (const hash of test.seen ?? []) {
+      const inv = readInventory(batchDir, hash);
+      if (inv) byHash.set(hash, { url: inv.url, sourceHash: hash, functions: inv.functions.map(cloneFn) });
+    }
+    for (const hit of test.hits ?? []) {
+      const cur = byHash.get(hit.sourceHash);
+      if (!cur) {
+        byHash.set(hit.sourceHash, { url: hit.url, sourceHash: hit.sourceHash, functions: hit.functions.map(cloneFn) });
+        continue;
+      }
+      overlayHits(cur.functions, hit.functions);
+    }
+    return [...byHash.values()];
+  }
+  // Legacy: union snapshot scripts (already may include full then hits).
+  const byHash = new Map<string, RawScript>();
+  for (const snap of test.snapshots ?? []) {
+    for (const s of snap.scripts) {
+      const cur = byHash.get(s.sourceHash);
+      if (!cur) {
+        byHash.set(s.sourceHash, { url: s.url, sourceHash: s.sourceHash, functions: s.functions.map(cloneFn) });
+      } else {
+        overlayHits(cur.functions, s.functions);
+      }
+    }
+  }
+  return [...byHash.values()];
+}
+
+function cloneFn(f: V8FunctionCoverage): V8FunctionCoverage {
+  return {
+    functionName: f.functionName,
+    isBlockCoverage: f.isBlockCoverage,
+    ranges: f.ranges.map((r) => ({ ...r })),
+  };
+}
+
+function overlayHits(into: V8FunctionCoverage[], hits: V8FunctionCoverage[]): void {
+  for (const h of hits) {
+    if (!h.ranges?.some((r) => r.count > 0)) continue;
+    const key = `${h.functionName ?? ''}|${h.ranges[0]?.startOffset ?? 0}:${h.ranges[0]?.endOffset ?? 0}`;
+    const existing = into.find(
+      (f) => `${f.functionName ?? ''}|${f.ranges[0]?.startOffset ?? 0}:${f.ranges[0]?.endOffset ?? 0}` === key,
+    );
+    if (!existing) {
+      into.push(cloneFn(h));
+      continue;
+    }
+    for (const r of h.ranges) {
+      if (r.count <= 0) continue;
+      const hit = existing.ranges.find((x) => x.startOffset === r.startOffset && x.endOffset === r.endOffset);
+      if (hit) hit.count = Math.max(hit.count, r.count);
+      else existing.ranges.push({ ...r });
+    }
+  }
 }
 
 export function readScript(batchDir: string, hash: string): string | undefined {

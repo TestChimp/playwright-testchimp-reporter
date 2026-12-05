@@ -1,13 +1,18 @@
 /**
  * Playwright fixture: records client-side V8 coverage for every Chromium page a test opens, when
  * TESTCHIMP_CODE_COVERAGE=1. Other browsers are skipped silently. Off by default, so normal runs pay nothing.
+ *
+ * Capture: CDP Page.frameStartedNavigating + wraps of goto/reload/goBack/goForward + final stop take.
+ * Optional TESTCHIMP_COVERAGE_POLL_MS enables a safety-net poller.
  */
-import { PageCoverageRecorder, type CdpLike } from './recorder';
+import { PageCoverageRecorder, type CdpLike, type RecorderResult } from './recorder';
 import {
   batchRawDir,
+  coveragePollMs,
   isCodeCoverageActive,
   cacheSourceMap,
   writeClientTest,
+  writeInventoryOnce,
   writeScriptOnce,
   readScript,
   type RawClientTest,
@@ -27,6 +32,55 @@ function bounded<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
 
 const META_SHA = `(() => { const m = document.querySelector('meta[name="testchimp-build-sha"]'); return m ? m.getAttribute('content') : null; })()`;
 
+const NAV_METHODS = ['goto', 'reload', 'goBack', 'goForward'] as const;
+
+/** Flush coverage immediately before Playwright-driven document navigations. */
+function wrapPageNavigations(page: any, rec: PageCoverageRecorder): void {
+  for (const method of NAV_METHODS) {
+    const original = page[method];
+    if (typeof original !== 'function') continue;
+    page[method] = async (...args: unknown[]) => {
+      await bounded(rec.snapshot(), 2000);
+      return original.apply(page, args);
+    };
+  }
+}
+
+function mergeResults(into: RecorderResult, from: RecorderResult): void {
+  for (const h of from.seen) if (!into.seen.includes(h)) into.seen.push(h);
+  const byHash = new Map(into.hits.map((s) => [s.sourceHash, s]));
+  for (const hit of from.hits) {
+    const cur = byHash.get(hit.sourceHash);
+    if (!cur) {
+      into.hits.push(hit);
+      byHash.set(hit.sourceHash, hit);
+      continue;
+    }
+    // Prefer longer function lists; counts already max-merged in the recorder.
+    const seenKeys = new Set(
+      cur.functions.map((f) => `${f.functionName}|${f.ranges[0]?.startOffset}:${f.ranges[0]?.endOffset}`),
+    );
+    for (const f of hit.functions) {
+      const k = `${f.functionName}|${f.ranges[0]?.startOffset}:${f.ranges[0]?.endOffset}`;
+      if (!seenKeys.has(k)) {
+        cur.functions.push(f);
+        seenKeys.add(k);
+      } else {
+        const existing = cur.functions.find(
+          (x) => `${x.functionName}|${x.ranges[0]?.startOffset}:${x.ranges[0]?.endOffset}` === k,
+        );
+        if (existing) {
+          for (const r of f.ranges) {
+            const er = existing.ranges.find((x) => x.startOffset === r.startOffset && x.endOffset === r.endOffset);
+            if (er) er.count = Math.max(er.count, r.count);
+            else existing.ranges.push({ ...r });
+          }
+        }
+      }
+    }
+  }
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function extendWebCodeCoverage(test: any): any {
   if (!isCodeCoverageActive()) return test;
@@ -39,16 +93,20 @@ export function extendWebCodeCoverage(test: any): any {
         return;
       }
       const batchDir = batchRawDir(batchId);
+      const pollMs = coveragePollMs();
       const recorders = new Map<unknown, PageCoverageRecorder>();
       const attach = async (p: any) => {
         if (recorders.has(p)) return;
         try {
           const session = await p.context().newCDPSession(p);
           const rec = new PageCoverageRecorder(session as unknown as CdpLike, {
+            pollMs,
             onSource: (hash, source) => writeScriptOnce(batchDir, hash, source),
+            onInventory: (hash, script) => writeInventoryOnce(batchDir, hash, script),
           });
           recorders.set(p, rec);
           await bounded(rec.start(), 3000);
+          wrapPageNavigations(p, rec);
         } catch (e) {
           recorders.delete(p);
           // Never fail a test over coverage.
@@ -70,15 +128,18 @@ export function extendWebCodeCoverage(test: any): any {
         } catch {
           metaBuildSha = undefined;
         }
-        const snapshots = [];
-        for (const rec of recorders.values()) snapshots.push(...((await bounded(rec.stop(), 5000)) ?? []));
+        const merged: RecorderResult = { seen: [], hits: [] };
+        for (const rec of recorders.values()) {
+          const part = (await bounded(rec.stop(), 5000)) ?? { seen: [], hits: [] };
+          mergeResults(merged, part);
+        }
         // The app may be gone by the time the reporter converts the data: keep each script's source map now.
         const mapJobs: Promise<unknown>[] = [];
-        for (const snap of snapshots) {
-          for (const sc of snap.scripts) {
-            const src = /^https?:/i.test(sc.url) ? readScript(batchDir, sc.sourceHash) : undefined;
-            if (src) mapJobs.push(cacheSourceMap(batchDir, sc.url, src));
-          }
+        for (const hash of merged.seen) {
+          const src = readScript(batchDir, hash);
+          const hit = merged.hits.find((h) => h.sourceHash === hash);
+          const url = hit?.url;
+          if (src && url && /^https?:/i.test(url)) mapJobs.push(cacheSourceMap(batchDir, url, src));
         }
         await bounded(Promise.all(mapJobs), 6000);
         const raw: RawClientTest = {
@@ -87,7 +148,8 @@ export function extendWebCodeCoverage(test: any): any {
           retry: testInfo.retry,
           title: testInfo.titlePath?.join(' › ') ?? testInfo.title,
           metaBuildSha,
-          snapshots,
+          seen: merged.seen,
+          hits: merged.hits,
         };
         try {
           writeClientTest(batchDir, raw);

@@ -144,7 +144,9 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
             });
             const jar = e.lib.verifiedJar ? e.lib.verifiedJar(await e.lib.ensureJacocoCli()) : await e.lib.ensureJacocoCli();
             const sources = roots.map((r) => path.resolve(e.repoRoot, r));
-            const xml = await e.lib.jacocoReportXml(jar, exec as string, [classes], sources, path.join(dir(group), `${comp.name}.xml`));
+            // Unique XML per collector (component + index): shared jacoco endpoints must not overwrite each other.
+            const xmlName = `${comp.name.replace(/[^A-Za-z0-9._-]+/g, '_')}-${n}.xml`;
+            const xml = await e.lib.jacocoReportXml(jar, exec as string, [classes], sources, path.join(dir(group), xmlName));
             return { status: 'OK', cov: e.lib.parseJacocoXml(xml, resolve) };
           },
         });

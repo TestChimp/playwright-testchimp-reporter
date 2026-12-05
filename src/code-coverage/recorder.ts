@@ -1,24 +1,32 @@
 /**
  * Records V8 precise coverage for one page through a CDP session.
  *
- * Chromium drops a document's coverage when the page navigates away, and no navigation event fires early
- * enough to read it first (checked against real Chromium). So the recorder polls: each poll takes the
- * coverage collected since the previous one, and the snapshots are unioned later. A script that runs and
- * is torn down between two polls is lost; the default 150 ms keeps that to scripts that navigate away
- * almost immediately.
+ * Chromium tears down the JS isolate on cross-document navigation — there is no flag to keep counters.
+ * Flush before tear-down via CDP `Page.frameStartedNavigating` (and Playwright nav wraps in the fixture).
+ * Optional `pollMs` / `TESTCHIMP_COVERAGE_POLL_MS` is a safety net only; default is off.
  */
-import { hashSource, type RawScript, type RawSnapshot } from './raw';
+import { hashSource, type RawScript, type V8FunctionCoverage } from './raw';
 
 export interface CdpLike {
   send(method: string, params?: Record<string, unknown>): Promise<any>;
   on(event: string, handler: (payload: any) => void): void;
+  off?(event: string, handler: (payload: any) => void): void;
   detach(): Promise<void>;
 }
 
 export interface RecorderOptions {
+  /**
+   * When > 0, poll takePreciseCoverage on this interval (ms). Default 0 = no poller;
+   * rely on CDP early-nav flush, fixture nav wraps, and the final stop() take.
+   */
   pollMs?: number;
   /** Receives each distinct script source once, keyed by content hash. */
   onSource(hash: string, source: string): void;
+  /**
+   * First sighting of a script hash: full V8 function list (including never-run), for batch inventory.
+   * Later takes only contribute count>0 hits into the recorder's merged hit map.
+   */
+  onInventory?(hash: string, script: RawScript): void;
 }
 
 /** Only scripts that can map to repo source: page scripts served over http(s) or from file. */
@@ -27,44 +35,105 @@ export function isTrackableScriptUrl(url: string | undefined): boolean {
   return /^(https?|file):\/\//i.test(url);
 }
 
+/** Hit-only merged coverage for one test attempt (inventory lives on disk per batch). */
+export interface RecorderResult {
+  seen: string[];
+  hits: RawScript[];
+}
+
+type HitFn = V8FunctionCoverage & { _key?: string };
+
+function rangeKey(r: { startOffset: number; endOffset: number }): string {
+  return `${r.startOffset}:${r.endOffset}`;
+}
+
+function mergeHitFunctions(into: HitFn[], from: V8FunctionCoverage[]): void {
+  // Index by name+first range so repeated takes of the same function accumulate count.
+  const byKey = new Map<string, HitFn>();
+  for (const f of into) {
+    const k = `${f.functionName ?? ''}|${f.ranges?.[0] ? rangeKey(f.ranges[0]) : ''}`;
+    byKey.set(k, f);
+  }
+  for (const f of from) {
+    if (!f.ranges?.some((r) => r.count > 0)) continue;
+    const k = `${f.functionName ?? ''}|${f.ranges?.[0] ? rangeKey(f.ranges[0]) : ''}`;
+    const existing = byKey.get(k);
+    if (!existing) {
+      const copy: HitFn = {
+        functionName: f.functionName,
+        isBlockCoverage: f.isBlockCoverage,
+        ranges: f.ranges.map((r) => ({ ...r })),
+      };
+      into.push(copy);
+      byKey.set(k, copy);
+      continue;
+    }
+    for (const r of f.ranges) {
+      if (r.count <= 0) continue;
+      const hit = existing.ranges.find((x) => x.startOffset === r.startOffset && x.endOffset === r.endOffset);
+      if (hit) hit.count = Math.max(hit.count, r.count);
+      else existing.ranges.push({ ...r });
+    }
+  }
+}
+
 export class PageCoverageRecorder {
-  readonly snapshots: RawSnapshot[] = [];
   private polling: ReturnType<typeof setInterval> | undefined;
   private inFlight: Promise<void> = Promise.resolve();
   private started = false;
-  private polling_busy = false;
-  /** Scripts whose full function list (including never-run functions) is already stored. */
+  private takeBusy = false;
+  /** Scripts whose full function list (including never-run functions) was emitted via onInventory. */
   private readonly fullySeen = new Set<string>();
   private readonly hashByScriptId = new Map<string, string>();
+  /** Merged count>0 functions per sourceHash. */
+  private readonly hitsByHash = new Map<string, { url: string; functions: HitFn[] }>();
+  private readonly onNav: (payload: any) => void;
+  private mainFrameId: string | undefined;
 
   constructor(
     private readonly cdp: CdpLike,
     private readonly opts: RecorderOptions,
-  ) {}
+  ) {
+    this.onNav = (payload: any) => {
+      // Main-frame document navigations only; subframe / same-document SPA changes are ignored.
+      if (this.mainFrameId && payload?.frameId && payload.frameId !== this.mainFrameId) return;
+      void this.snapshot();
+    };
+  }
 
   async start(): Promise<void> {
     await this.cdp.send('Profiler.enable');
     await this.cdp.send('Debugger.enable');
+    await this.cdp.send('Page.enable');
+    try {
+      const tree = await this.cdp.send('Page.getFrameTree');
+      this.mainFrameId = tree?.frameTree?.frame?.id;
+    } catch {
+      this.mainFrameId = undefined;
+    }
     await this.cdp.send('Profiler.startPreciseCoverage', { callCount: false, detailed: true });
+    this.cdp.on('Page.frameStartedNavigating', this.onNav);
+    // Earlier signal for some renderer-initiated navigations (best effort; may be absent).
+    this.cdp.on('Page.frameRequestedNavigation', this.onNav);
     this.started = true;
-    const ms = this.opts.pollMs ?? 150;
-    this.polling = setInterval(() => {
-      // A slow poll must not queue more polls behind it.
-      if (!this.polling_busy) void this.snapshot();
-    }, ms);
-    // Never keep a worker alive just for this timer.
-    (this.polling as any).unref?.();
+    const ms = this.opts.pollMs ?? 0;
+    if (ms > 0) {
+      this.polling = setInterval(() => {
+        if (!this.takeBusy) void this.snapshot();
+      }, ms);
+      (this.polling as any).unref?.();
+    }
   }
 
   /** Take what ran since the last snapshot. Safe to call concurrently: calls are serialised. */
   snapshot(): Promise<void> {
     const run = async () => {
       if (!this.started) return;
-      this.polling_busy = true;
+      this.takeBusy = true;
       try {
         await this.takeOnce();
       } finally {
-        this.polling_busy = false;
+        this.takeBusy = false;
       }
     };
     this.inFlight = this.inFlight.then(run, run);
@@ -72,32 +141,43 @@ export class PageCoverageRecorder {
   }
 
   private async takeOnce(): Promise<void> {
-    {
-      let taken: any;
-      try {
-        taken = await this.cdp.send('Profiler.takePreciseCoverage');
-      } catch {
-        return; // the page or its target is gone
+    let taken: any;
+    try {
+      taken = await this.cdp.send('Profiler.takePreciseCoverage');
+    } catch {
+      return; // the page or its target is gone
+    }
+    for (const s of taken?.result ?? []) {
+      if (!isTrackableScriptUrl(s.url)) continue;
+      const hash = await this.sourceHashOf(s.scriptId);
+      if (!hash) continue;
+      const allFns: V8FunctionCoverage[] = s.functions ?? [];
+      if (!this.fullySeen.has(hash)) {
+        this.fullySeen.add(hash);
+        this.opts.onInventory?.(hash, { url: s.url, sourceHash: hash, functions: allFns });
       }
-      const scripts: RawScript[] = [];
-      for (const s of taken?.result ?? []) {
-        if (!isTrackableScriptUrl(s.url)) continue;
-        const hash = await this.sourceHashOf(s.scriptId);
-        if (!hash) continue;
-        // The first sighting keeps every function, so never-run code still counts as executable. After that
-        // only functions that ran matter; the rest repeats the same count-0 list on every poll.
-        let functions = s.functions;
-        if (this.fullySeen.has(hash)) functions = functions.filter((f: any) => f.ranges?.some((r: any) => r.count > 0));
-        else this.fullySeen.add(hash);
-        if (functions.length) scripts.push({ url: s.url, sourceHash: hash, functions });
+      const hitFns = allFns.filter((f) => f.ranges?.some((r) => r.count > 0));
+      if (!hitFns.length) continue;
+      let entry = this.hitsByHash.get(hash);
+      if (!entry) {
+        entry = { url: s.url, functions: [] };
+        this.hitsByHash.set(hash, entry);
+      } else {
+        entry.url = s.url;
       }
-      if (scripts.length) this.snapshots.push({ scripts });
+      mergeHitFunctions(entry.functions, hitFns);
     }
   }
 
-  async stop(): Promise<RawSnapshot[]> {
+  async stop(): Promise<RecorderResult> {
     if (this.polling) clearInterval(this.polling);
     this.polling = undefined;
+    try {
+      this.cdp.off?.('Page.frameStartedNavigating', this.onNav);
+      this.cdp.off?.('Page.frameRequestedNavigation', this.onNav);
+    } catch {
+      /* ignore */
+    }
     try {
       await this.snapshot();
       await this.cdp.send('Profiler.stopPreciseCoverage').catch(() => undefined);
@@ -105,7 +185,11 @@ export class PageCoverageRecorder {
       this.started = false;
       await this.cdp.detach().catch(() => undefined);
     }
-    return this.snapshots;
+    const hits: RawScript[] = [];
+    for (const [sourceHash, v] of this.hitsByHash) {
+      if (v.functions.length) hits.push({ url: v.url, sourceHash, functions: v.functions });
+    }
+    return { seen: [...this.fullySeen], hits };
   }
 
   private async sourceHashOf(scriptId: string): Promise<string | undefined> {

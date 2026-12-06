@@ -696,6 +696,7 @@ export class TestChimpReporter implements Reporter {
     result: TestResult,
     ids: { testId?: string; executionId?: string }
   ): Promise<void> {
+    this.codeCoverage?.noteTest(test.id, ids.testId);
     await this.ingestApiCoverageIfPresent(test, result, ids);
     await this.ingestFeatureFlagsIfPresent(test, result, ids);
   }

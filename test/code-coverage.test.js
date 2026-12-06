@@ -6,7 +6,7 @@ const path = require('path');
 
 const { PageCoverageRecorder, isTrackableScriptUrl } = require('../dist/code-coverage/recorder.js');
 const raw = require('../dist/code-coverage/raw.js');
-const { chunkEvidence, chunkTests, makeUrlPathResolver, MAX_TESTS_PER_CHUNK, coverageMemorySnapshot } = require('../dist/code-coverage/session.js');
+const { chunkEvidence, chunkTests, makeUrlPathResolver, namedTestRef, MAX_TESTS_PER_CHUNK, coverageMemorySnapshot } = require('../dist/code-coverage/session.js');
 
 function fakeCdp(takes, sources) {
   const calls = [];
@@ -151,6 +151,23 @@ describe('chunking', () => {
   it('splits tests by count', () => {
     const tests = Array.from({ length: MAX_TESTS_PER_CHUNK + 1 }, (_, i) => ({ testExecutionRef: `t${i}`, coveredBitset: 'AA==' }));
     assert.deepEqual(chunkTests(tests).map((c) => c.length), [MAX_TESTS_PER_CHUNK, 1]);
+  });
+});
+
+describe('namedTestRef', () => {
+  const ids = new Map([['pw1', 'tc-1'], ['pw2', 'tc-1']]);
+  it('names a known test by its TestChimp id and keeps the attempt and repeat', () => {
+    assert.equal(namedTestRef('pw1_attempt_2', ids, new Set()), 'tc-1_attempt_2');
+    assert.equal(namedTestRef('pw1_attempt_0_r1', ids, new Set()), 'tc-1_attempt_0_r1');
+  });
+  it('leaves unknown refs alone', () => {
+    assert.equal(namedTestRef('other_attempt_0', ids, new Set()), 'other_attempt_0');
+    assert.equal(namedTestRef('not-a-ref', ids, new Set()), 'not-a-ref');
+  });
+  it('does not let two runner tests take the same name', () => {
+    const taken = new Set();
+    assert.equal(namedTestRef('pw1_attempt_0', ids, taken), 'tc-1_attempt_0');
+    assert.equal(namedTestRef('pw2_attempt_0', ids, taken), 'pw2_attempt_0');
   });
 });
 

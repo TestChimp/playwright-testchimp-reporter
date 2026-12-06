@@ -188,6 +188,20 @@ type CollectorStatus =
   | 'CODE_COLLECTOR_UNRESOLVED'
   | 'CODE_COLLECTOR_DIRTY';
 
+/**
+ * The fixture names a test attempt `<runner test id>_attempt_<n>` (plus `_r<n>` for repeats). The platform lists tests
+ * by name, so a ref whose runner id is known to belong to a TestChimp test is sent as `<TestChimp test id>_attempt_<n>`.
+ * Anything else, or a name another test already took in this batch, goes as it is.
+ */
+export function namedTestRef(ref: string, testchimpIdByRunnerId: Map<string, string>, taken: Set<string>): string {
+  const m = /^(.*)_attempt_(\d+)((?:_r\d+)?)$/.exec(ref);
+  const tc = m ? testchimpIdByRunnerId.get(m[1]) : undefined;
+  const named = m && tc ? `${tc}_attempt_${m[2]}${m[3]}` : ref;
+  const out = taken.has(named) ? ref : named;
+  taken.add(out);
+  return out;
+}
+
 export class CodeCoverageSession {
   private constructor(
     private readonly ctx: SessionContext,
@@ -203,6 +217,13 @@ export class CodeCoverageSession {
 
   private log(line: string) {
     (this.ctx.log ?? ((l) => console.log(l)))(`[TestChimp] ${line}`);
+  }
+
+  private readonly testchimpIdByRunnerId = new Map<string, string>();
+
+  /** Records which TestChimp test a Playwright test is, so its coverage can be listed by name. */
+  noteTest(runnerTestId: string, testchimpTestId: string | undefined): void {
+    if (runnerTestId && testchimpTestId) this.testchimpIdByRunnerId.set(runnerTestId, testchimpTestId);
   }
 
   /** Returns null (after logging why) when coverage cannot run; the test run is unaffected. */
@@ -663,7 +684,11 @@ export class CodeCoverageSession {
       this.log('code coverage: too many functions for per-test evidence in one request; skipping per-test detail.');
       return clientMerged.length;
     }
-    const testChunks = chunkTests(Object.entries(bitsets).map(([ref, b]) => ({ testExecutionRef: ref, coveredBitset: b })));
+    const takenRefs = new Set<string>();
+    const testChunks = chunkTests(Object.entries(bitsets).map(([ref, b]) => ({
+      testExecutionRef: namedTestRef(ref, this.testchimpIdByRunnerId, takenRefs),
+      coveredBitset: b,
+    })));
     for (const [i, chunk] of testChunks.entries()) {
       await withRetry(() => this.ctx.api.ingestCodeTestEvidence({
         batchInvocationId: this.ctx.batchId,

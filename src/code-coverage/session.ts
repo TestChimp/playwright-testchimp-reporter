@@ -36,7 +36,7 @@ export interface CoverageLib extends Partial<ServerLib> {
   inventoryAtCommit(repo: any, sha: string, opts: any): Promise<Map<string, any>>;
   FileInventoryCache: new () => any;
   v8ToLines(scripts: any[], opts: any): Promise<Map<string, any>>;
-  normalizeSourcePath(raw: string, opts?: { repoRoot?: string }): string | null;
+  normalizeSourcePath(raw: string, opts?: { repoRoot?: string; pathMap?: Record<string, string> }): string | null;
   buildEvidence(files: Iterable<any>, cov: Map<string, any>, side: 'CLIENT' | 'SERVER'): { units: UnitEvidence[] };
   mergeEvidence(list: UnitEvidence[]): UnitEvidence[];
   mergeCoverage(into: Map<string, any>, from: Map<string, any>): Map<string, any>;
@@ -176,6 +176,7 @@ export function chunkTests(tests: { testExecutionRef: string; coveredBitset: str
 interface BrowserComponent {
   name: string;
   sourceRoots: string[];
+  pathMap?: Record<string, string>;
   buildSha?: { from: string; var?: string; url?: string; jsonPath?: string };
   sourceMaps?: { from: string; dir?: string };
 }
@@ -251,7 +252,10 @@ export class CodeCoverageSession {
     const components: BrowserComponent[] = [];
     for (const c of config.components as any[]) {
       const b = (c.collectors ?? []).find((x: any) => x.type === 'browser');
-      if (b) components.push({ name: c.name, sourceRoots: c.sourceRoots, buildSha: b.buildSha, sourceMaps: b.sourceMaps });
+      if (b) {
+        const pathMap = (c.pathMap || b.pathMap) ? { ...(c.pathMap ?? {}), ...(b.pathMap ?? {}) } : undefined;
+        components.push({ name: c.name, sourceRoots: c.sourceRoots, pathMap, buildSha: b.buildSha, sourceMaps: b.sourceMaps });
+      }
     }
     const head: string | null = await repo.resolveCommit('HEAD');
     if (!head) {
@@ -608,11 +612,13 @@ export class CodeCoverageSession {
         scriptId: s.sourceHash,
         functions: s.functions,
       }));
+      const mergedClientPathMap = Object.assign({}, ...this.components.map((c) => c.pathMap ?? {}));
+      const clientPathMap = Object.keys(mergedClientPathMap).length ? mergedClientPathMap : undefined;
       const cov = await lib.v8ToLines(scripts, {
         getSource: (s: any) => readScript(batchDir, s.scriptId),
         io,
         normalize: (resolved: string) =>
-          lib.normalizeSourcePath(resolved, { repoRoot }) ?? (/^https?:\/\//i.test(resolved) ? byUrl(resolved) : null),
+          lib.normalizeSourcePath(resolved, { repoRoot, pathMap: clientPathMap }) ?? (/^https?:\/\//i.test(resolved) ? byUrl(resolved) : null),
       });
       for (const p of cov.keys()) touched.add(p);
 

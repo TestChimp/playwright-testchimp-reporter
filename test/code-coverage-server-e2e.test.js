@@ -131,4 +131,69 @@ describe('server code coverage end to end', { skip: !lib && 'code-coverage lib n
     const close = calls.find((c) => c[0] === 'close')[1];
     assert.equal(close.collectors.find((c) => c.collectorType === 'node-inspector').status, 'CODE_COLLECTOR_INVALID_SHA');
   });
+
+  it('collects coverage when the Node process runs from an out-of-repo container-like directory using pathMap', async (t) => {
+    const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tc-srv-repo-')));
+    const containerSim = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tc-srv-container-')));
+    const git = (...a) => execFileSync('git', a, { cwd: repo, encoding: 'utf8' });
+    fs.mkdirSync(path.join(repo, 'services/scriptservice'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.testchimp'), { recursive: true });
+    const srcCode = [
+      "const http = require('http');",
+      'function containerHandled(x) {',
+      '  return x + 10;',
+      '}',
+      'function containerUnused() {',
+      '  return 99;',
+      '}',
+      'http.createServer((_q, r) => { r.end(String(containerHandled(5))); }).listen(Number(process.env.PORT));',
+      'module.exports = { containerUnused };',
+      '',
+    ].join('\n');
+    fs.writeFileSync(path.join(repo, 'services/scriptservice/server.js'), srcCode);
+    // Copy to out-of-repo directory simulating `/app/server.js` inside a Docker container
+    fs.writeFileSync(path.join(containerSim, 'server.js'), srcCode);
+
+    const port = await freePort();
+    const inspect = await freePort();
+    fs.writeFileSync(path.join(repo, '.testchimp/coverage.json'), JSON.stringify({
+      schemaVersion: 1,
+      components: [{
+        name: 'scriptservice',
+        sourceRoots: ['services/scriptservice'],
+        collectors: [{
+          type: 'node-inspector',
+          endpoints: [`127.0.0.1:${inspect}`],
+          pathMap: { [containerSim]: 'services/scriptservice' },
+        }],
+      }],
+    }));
+    git('init', '-q'); git('config', 'user.email', 't@t'); git('config', 'user.name', 't');
+    git('add', '-A'); git('commit', '-q', '-m', 'init');
+
+    const child = spawn(process.execPath, [`--inspect=127.0.0.1:${inspect}`, path.join(containerSim, 'server.js')], {
+      env: { ...process.env, PORT: String(port) },
+      stdio: 'ignore',
+    });
+    t.after(() => child.kill());
+    for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${port}/`); break; } catch { await sleep(100); } }
+
+    const calls = [];
+    const api = {
+      codeCoverageBatchOpen: async (b) => { calls.push(['open', b]); return {}; },
+      codeCoverageBatchClose: async (b) => { calls.push(['close', b]); return {}; },
+      ingestCodeFunctionEvidence: async (b) => { calls.push(['evidence', b]); },
+      ingestCodeTestEvidence: async (b) => { calls.push(['tests', b]); },
+    };
+    const env = { TESTCHIMP_COVERAGE_DIR: path.join(repo, '.testchimp/coverage') };
+    const session = await CodeCoverageSession.begin({ api, lib, batchId: 'container-batch', cwd: repo, env, log: () => {} });
+    assert.ok(session, 'session starts');
+    await fetch(`http://127.0.0.1:${port}/`);
+    await session.finish();
+
+    const evidence = calls.filter((c) => c[0] === 'evidence').flatMap((c) => c[1].evidence);
+    assert.ok(evidence.some((e) => e.componentName === 'scriptservice' && e.coveredRelLines.length > 0), 'mapped container evidence uploaded');
+    const close = calls.find((c) => c[0] === 'close')[1];
+    assert.equal(close.collectors[0].status, 'CODE_COLLECTOR_OK');
+  });
 });

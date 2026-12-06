@@ -14,14 +14,22 @@ export interface ServerLib {
   NodeInspectorCollector: new (endpoints: string[]) => { start(): Promise<void>; collect(): Promise<any[]>; discard(): Promise<void>; unreachable: string[] };
   ensureJacocoCli(): Promise<string>;
   verifiedJar?(jar: string): string;
+  extractContainerClasses?(
+    container: string,
+    containerClassesPath: string,
+    destDir: string,
+    opts?: { includeJars?: string[]; cwd?: string },
+  ): Promise<string[]>;
   jacocoDump(jar: string, endpoint: string, dest: string, o: { reset: boolean }): Promise<void>;
   jacocoReportXml(jar: string, exec: string, classes: string[], sources: string[], out: string): Promise<string>;
-  dotnetSnapshot(sessionId: string, out: string, o: { reset: boolean }): Promise<void>;
+  dotnetSnapshot(sessionId: string, out: string, o: { reset: boolean; container?: string; cwd?: string }): Promise<void>;
   readCobertura(out: string): string;
   parseJacocoXml(xml: string, resolve: (p: string) => string | null): Map<string, any>;
   parseCoberturaXml(xml: string, resolve: (p: string, sources?: string[]) => string | null): Map<string, any>;
   v8ToLines(scripts: any[], opts: any): Promise<Map<string, any>>;
-  normalizeSourcePath(raw: string, opts?: { repoRoot?: string }): string | null;
+  normalizeSourcePath(raw: string, opts?: { repoRoot?: string; pathMap?: Record<string, string> }): string | null;
+  applyPathMap?(raw: string, pathMap?: Record<string, string>): string | null;
+  mergePathMaps?(a?: Record<string, string>, b?: Record<string, string>): Record<string, string> | undefined;
 }
 
 /** `liveBlobs`: git blob hash of the script text actually running, for files that run unbundled (no source map). */
@@ -68,6 +76,40 @@ function reportedEndpoint(list: string[]): string {
   return norm.find((e) => !isLoopback(e)) ?? norm[0] ?? '';
 }
 
+function mergeMaps(lib: ServerLib, compMap?: Record<string, string>, collMap?: Record<string, string>): Record<string, string> | undefined {
+  if (lib.mergePathMaps) return lib.mergePathMaps(compMap, collMap);
+  if (!compMap && !collMap) return undefined;
+  return { ...(compMap ?? {}), ...(collMap ?? {}) };
+}
+
+function resolveContainerMapOnHost(
+  lib: ServerLib,
+  repoRoot: string,
+  absMapPath: string,
+  pathMap?: Record<string, string>,
+  sourceMaps?: { from?: string; dir?: string },
+): string | undefined {
+  const mappedRel = lib.applyPathMap
+    ? lib.applyPathMap(absMapPath, pathMap)
+    : lib.normalizeSourcePath(absMapPath, { repoRoot, pathMap });
+  if (mappedRel) {
+    const candidate = path.resolve(repoRoot, mappedRel);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  if (sourceMaps?.from === 'disk' && sourceMaps.dir) {
+    const baseDir = path.resolve(repoRoot, sourceMaps.dir);
+    // Try suffix under sourceMaps.dir (for example `/app/dist/routes/x.js.map` -> `<dir>/routes/x.js.map` or `<dir>/dist/routes/x.js.map`).
+    const parts = absMapPath.replace(/\\/g, '/').split('/').filter(Boolean);
+    for (let i = 0; i < parts.length; i++) {
+      const candidate = path.resolve(baseDir, parts.slice(i).join('/'));
+      if (candidate.startsWith(baseDir + path.sep) && fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return undefined;
+}
+
 export function createServerCollectors(components: any[], e: Env): ServerCollector[] {
   const out: ServerCollector[] = [];
   const dir = (key: string) => path.join(batchRawDir(e.batchId, e.env, e.cwd), 'server', key.replace(/[^A-Za-z0-9._-]+/g, '_'));
@@ -81,11 +123,12 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
   };
   for (const comp of components) {
     const roots: string[] = comp.sourceRoots ?? [];
-    const resolve = makeReportPathResolver(e.lib, e.repoRoot, roots, e.repoFiles);
     let idx = 0;
     for (const c of comp.collectors ?? []) {
       const n = idx++;
       const base = { component: comp.name, buildSha: c.buildSha };
+      const pathMap = mergeMaps(e.lib, comp.pathMap, c.pathMap);
+      const resolve = makeReportPathResolver(e.lib, e.repoRoot, roots, e.repoFiles, pathMap);
       if (c.type === 'node-inspector') {
         const endpoints: string[] = c.endpoints ?? [];
         if (!endpoints.length) throw new Error(`component ${comp.name}: node-inspector needs "endpoints"`);
@@ -110,8 +153,18 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
               if (node.unreachable.length) console.log(`[TestChimp] code coverage: lost the inspector at ${node.unreachable.join(', ')} during the run. If Playwright's webServer starts it, add globalTeardown: require.resolve('@testchimp/playwright/coverage-teardown') to your Playwright config.`);
               return got as any[];
             });
-            const io = { readFile: (p: string) => { try { return fs.readFileSync(p, 'utf8'); } catch { return undefined; } } };
-            const normalize = (r: string) => e.lib.normalizeSourcePath(r, { repoRoot: e.repoRoot });
+            const io = {
+              readFile: (p: string) => {
+                if (c.sourceMaps?.from === 'inline') return undefined;
+                try {
+                  return fs.readFileSync(p, 'utf8');
+                } catch {
+                  return undefined;
+                }
+              },
+              resolveLocalPath: (abs: string) => resolveContainerMapOnHost(e.lib, e.repoRoot, abs, pathMap, c.sourceMaps),
+            };
+            const normalize = (r: string) => e.lib.normalizeSourcePath(r, { repoRoot: e.repoRoot, pathMap });
             const cov = await e.lib.v8ToLines(scripts, { getSource: (s: any) => s.source, io, normalize, identity: (s: any) => normalize(s.url), unreportedAsUncovered: true });
             const liveBlobs = new Map<string, string>();
             for (const s of scripts) {
@@ -122,7 +175,10 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
           },
         });
       } else if (c.type === 'jacoco-tcp') {
-        if (!c.endpoint || !c.classesDir) throw new Error(`component ${comp.name}: jacoco-tcp needs "endpoint" and "classesDir"`);
+        const hasContainer = !!(c.container && c.containerClassesPath);
+        if (!c.endpoint || (!c.classesDir && !hasContainer)) {
+          throw new Error(`component ${comp.name}: jacoco-tcp needs "endpoint" and either "classesDir" or ("container" + "containerClassesPath")`);
+        }
         const group = `jacoco|${normalizeEndpoint(c.endpoint)}`;
         out.push({
           ...base, key: `${comp.name}|jacoco-tcp|${n}`, type: 'jacoco-tcp', endpoint: reportedEndpoint([c.endpoint]), resetCapable: !e.shared,
@@ -134,8 +190,26 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
             });
           },
           async collect() {
-            const classes = path.resolve(e.repoRoot, c.classesDir);
-            if (!fs.existsSync(classes)) throw new Error(`classesDir ${c.classesDir} does not exist; build before the run`);
+            let classfiles: string[];
+            if (hasContainer && e.lib.extractContainerClasses) {
+              const includeKey = (c.containerIncludeJars ?? []).slice().sort().join(',');
+              const extractKey = `${group}|classes|${c.container}|${c.containerClassesPath}|${includeKey}`;
+              classfiles = await once(extractKey, () =>
+                e.lib.extractContainerClasses!(
+                  c.container,
+                  c.containerClassesPath,
+                  path.join(dir(group), `container-classes-${n}`),
+                  { includeJars: c.containerIncludeJars, cwd: e.repoRoot },
+                ),
+              );
+            } else {
+              if (!c.classesDir) {
+                throw new Error(`component ${comp.name}: @testchimp/code-coverage is too old for container class extraction; upgrade it or set classesDir`);
+              }
+              const classes = path.resolve(e.repoRoot, c.classesDir);
+              if (!fs.existsSync(classes)) throw new Error(`classesDir ${c.classesDir} does not exist; build before the run`);
+              classfiles = [classes];
+            }
             const exec = await once(`${group}|dump`, async () => {
               const jar = await e.lib.ensureJacocoCli();
               const file = path.join(dir(group), 'jacoco.exec');
@@ -146,44 +220,83 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
             const sources = roots.map((r) => path.resolve(e.repoRoot, r));
             // Unique XML per collector (component + index): shared jacoco endpoints must not overwrite each other.
             const xmlName = `${comp.name.replace(/[^A-Za-z0-9._-]+/g, '_')}-${n}.xml`;
-            const xml = await e.lib.jacocoReportXml(jar, exec as string, [classes], sources, path.join(dir(group), xmlName));
+            const xml = await e.lib.jacocoReportXml(jar, exec as string, classfiles, sources, path.join(dir(group), xmlName));
             return { status: 'OK', cov: e.lib.parseJacocoXml(xml, resolve) };
           },
         });
       } else if (c.type === 'dotnet-coverage') {
-        if (!c.sessionId) throw new Error(`component ${comp.name}: dotnet-coverage needs "sessionId"`);
-        const group = `dotnet|${c.sessionId}`;
-        out.push({
-          // Unverified against a live server (spike S5): do not claim isolation we have not proven.
-          ...base, key: `${comp.name}|dotnet-coverage|${n}`, type: 'dotnet-coverage', endpoint: 'localhost', resetCapable: false,
-          async start() {
-            await once(`${group}|start`, async () => {
-              fs.mkdirSync(dir(group), { recursive: true });
-              if (!e.shared) await e.lib.dotnetSnapshot(c.sessionId, path.join(dir(group), 'discard.cobertura.xml'), { reset: true });
-            });
-          },
-          async collect() {
-            const file = await once(`${group}|snap`, async () => {
-              const f = path.join(dir(group), 'cobertura.xml');
-              await e.lib.dotnetSnapshot(c.sessionId, f, { reset: !e.shared });
-              return f;
-            });
-            return { status: 'OK', cov: e.lib.parseCoberturaXml(e.lib.readCobertura(file as string), resolve) };
-          },
-        });
+        const mode: 'live' | 'deferred' = c.mode === 'deferred' ? 'deferred' : 'live';
+        if (mode === 'deferred') {
+          if (!c.reportPath) throw new Error(`component ${comp.name}: dotnet-coverage mode "deferred" needs "reportPath"`);
+          out.push({
+            ...base, key: `${comp.name}|dotnet-coverage|${n}`, type: 'dotnet-coverage', endpoint: '', resetCapable: false,
+            async start() {
+              const target = path.resolve(e.repoRoot, c.reportPath);
+              const safe = target.startsWith(path.resolve(e.repoRoot, '.testchimp') + path.sep);
+              if (!safe) {
+                console.log(`[TestChimp] code coverage: ${comp.name} reportPath ${c.reportPath} is outside .testchimp/, so stale Cobertura files are not cleared automatically.`);
+                return;
+              }
+              if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+                fs.rmSync(target, { force: true });
+              }
+            },
+            async collect() {
+              return { status: 'PENDING' };
+            },
+          });
+        } else {
+          if (!c.sessionId) throw new Error(`component ${comp.name}: dotnet-coverage needs "sessionId"`);
+          const group = `dotnet|${c.container ?? 'host'}|${c.sessionId}`;
+          const target = c.container ? `container:${c.container}` : 'localhost';
+          out.push({
+            // Unverified against a live server (spike S5): do not claim isolation we have not proven.
+            ...base, key: `${comp.name}|dotnet-coverage|${n}`, type: 'dotnet-coverage', endpoint: target, resetCapable: false,
+            async start() {
+              await once(`${group}|start`, async () => {
+                fs.mkdirSync(dir(group), { recursive: true });
+                if (!e.shared) {
+                  await e.lib.dotnetSnapshot(c.sessionId, path.join(dir(group), 'discard.cobertura.xml'), {
+                    reset: true,
+                    container: c.container,
+                    cwd: e.repoRoot,
+                  });
+                }
+              });
+            },
+            async collect() {
+              const file = await once(`${group}|snap`, async () => {
+                const f = path.join(dir(group), 'cobertura.xml');
+                await e.lib.dotnetSnapshot(c.sessionId, f, {
+                  reset: !e.shared,
+                  container: c.container,
+                  cwd: e.repoRoot,
+                });
+                return f;
+              });
+              return { status: 'OK', cov: e.lib.parseCoberturaXml(e.lib.readCobertura(file as string), resolve) };
+            },
+          });
+        }
       } else if (c.type === 'coverage-py') {
         out.push({
           ...base, key: `${comp.name}|coverage-py|${n}`, type: 'coverage-py', endpoint: '', resetCapable: false,
           async start() {
             // A fresh server per batch: stale data files would be counted into this batch. Only coverage.py's own
-            // data files (".coverage" / ".coverage.<host>.<pid>.<rand>") under .testchimp/ are ever removed.
+            // data/report files under .testchimp/ are ever removed.
             const d = path.resolve(e.repoRoot, c.dataDir);
             const safe = d.startsWith(path.resolve(e.repoRoot, '.testchimp') + path.sep);
             if (!safe) {
               console.log(`[TestChimp] code coverage: ${comp.name} dataDir ${c.dataDir} is outside .testchimp/, so stale coverage files are not cleared automatically.`);
               return;
             }
-            if (fs.existsSync(d)) for (const f of fs.readdirSync(d)) if (f === '.coverage' || /^\.coverage\.[^/]+$/.test(f)) fs.rmSync(path.join(d, f), { force: true });
+            if (fs.existsSync(d)) {
+              for (const f of fs.readdirSync(d)) {
+                if (f === '.coverage' || /^\.coverage\.[^/]+$/.test(f) || /^tc-coverage-report\.(json|xml)$/.test(f)) {
+                  fs.rmSync(path.join(d, f), { force: true });
+                }
+              }
+            }
           },
           async collect() {
             // The Python server is still running; `testchimp coverage collect --batch <id>` finishes this after it stops.
@@ -202,10 +315,14 @@ export function makeReportPathResolver(
   repoRoot: string,
   roots: string[],
   repoFiles: Set<string>,
-): (p: string) => string | null {
-  return (p) => {
-    const abs = lib.normalizeSourcePath(p, { repoRoot });
-    if (abs && repoFiles.has(abs)) return abs;
+  pathMap?: Record<string, string>,
+): (p: string, sources?: string[]) => string | null {
+  return (p, sources) => {
+    const candidatesToTry = [p, ...(sources ?? []).map((s) => `${s.replace(/\/+$/, '')}/${p.replace(/^\/+/, '')}`)];
+    for (const raw of candidatesToTry) {
+      const abs = lib.normalizeSourcePath(raw, { repoRoot, pathMap });
+      if (abs && repoFiles.has(abs)) return abs;
+    }
     const rel = p.replace(/\\/g, '/').replace(/^\/+/, '');
     for (const r of roots) {
       const cand = [r.replace(/\/+$/, ''), rel].filter(Boolean).join('/');

@@ -66,4 +66,113 @@ describe('collector sharing and safety', () => {
     assert.deepStrictEqual(fs.readdirSync(path.join(tmp, '.testchimp/py')), ['.coveragerc']);
     assert.ok(fs.existsSync(path.join(tmp, '.coveragerc')));
   });
+
+  it('wires pathMap for containerized node-inspector without falsely flagging compiled dist scripts in liveBlobs', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-node-c-'));
+    fs.mkdirSync(path.join(tmp, 'services/scriptservice/dist'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'services/scriptservice/dist/server.js.map'), '{"version":3}');
+    class Node {
+      constructor() { this.unreachable = []; }
+      async start() {}
+      async collect() {
+        return [{ url: 'file:///app/dist/server.js', scriptId: '1', functions: [], source: 'console.log(1);\n//# sourceMappingURL=server.js.map' }];
+      }
+    }
+    let receivedMappedContent;
+    let normalizedResult;
+    const containerLib = {
+      NodeInspectorCollector: Node,
+      applyPathMap: (raw, map) => (map && raw.startsWith('/app/') ? `services/scriptservice/${raw.slice(5)}` : null),
+      normalizeSourcePath: (raw, opts) => {
+        if (opts?.pathMap && raw.includes('/app/')) {
+          const idx = raw.indexOf('/app/');
+          return `services/scriptservice/${raw.slice(idx + 5)}`;
+        }
+        return null;
+      },
+      v8ToLines: async (_scripts, opts) => {
+        const localPath = opts.io.resolveLocalPath('/app/dist/server.js.map');
+        receivedMappedContent = localPath ? opts.io.readFile(localPath) : undefined;
+        normalizedResult = opts.normalize('/app/server.ts');
+        return new Map([[normalizedResult, { executable: new Set([1]), covered: new Set([1]) }]]);
+      },
+    };
+    const repoSet = new Set(['services/scriptservice/server.ts']);
+    const comps = [{
+      name: 'scriptservice',
+      sourceRoots: ['services/scriptservice'],
+      pathMap: { '/app': 'services/scriptservice' },
+      collectors: [{ type: 'node-inspector', endpoints: ['127.0.0.1:9229'] }],
+    }];
+    const out = createServerCollectors(comps, { lib: containerLib, repoRoot: tmp, repoFiles: repoSet, batchId: 'b-node', env: { TESTCHIMP_COVERAGE_DIR: tmp }, cwd: tmp });
+    await out[0].start();
+    const res = await out[0].collect();
+    assert.strictEqual(res.status, 'OK');
+    assert.strictEqual(receivedMappedContent, '{"version":3}');
+    assert.strictEqual(normalizedResult, 'services/scriptservice/server.ts');
+    assert.strictEqual(res.liveBlobs.size, 0, 'compiled dist script with source map is not added to liveBlobs');
+  });
+
+  it('supports jacoco-tcp container class extraction and dotnet-coverage container/deferred modes', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-jac-c-'));
+    fs.mkdirSync(path.join(tmp, '.testchimp/dotnet'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, '.testchimp/dotnet/cobertura.xml'), '<stale/>');
+    const extractedCalls = [];
+    const dotnetCalls = [];
+    const cLib = {
+      ...lib,
+      ensureJacocoCli: async () => '/fake/jacococli.jar',
+      jacocoDump: async () => {},
+      extractContainerClasses: async (container, cPath, _dest, opts) => {
+        extractedCalls.push({ container, cPath, includeJars: opts.includeJars });
+        return ['/extracted/classes', '/extracted/libs/feature-ingest.jar'];
+      },
+      jacocoReportXml: async (_jar, _exec, classfiles) => {
+        assert.deepStrictEqual(classfiles, ['/extracted/classes', '/extracted/libs/feature-ingest.jar']);
+        return '<report/>';
+      },
+      parseJacocoXml: () => new Map([['svc/src/main/java/com/acme/Foo.java', {}]]),
+      dotnetSnapshot: async (sid, out, opts) => {
+        dotnetCalls.push({ sid, container: opts.container, reset: opts.reset });
+        fs.writeFileSync(out, '<coverage/>');
+      },
+      readCobertura: (f) => fs.readFileSync(f, 'utf8'),
+      parseCoberturaXml: () => new Map(),
+    };
+    const comps = [
+      {
+        name: 'featureservice',
+        sourceRoots: ['svc/src/main/java'],
+        collectors: [{
+          type: 'jacoco-tcp',
+          endpoint: '127.0.0.1:6301',
+          container: 'compose:featureservice',
+          containerClassesPath: '/app/app.jar',
+          containerIncludeJars: ['feature-ingest-*.jar'],
+        }],
+      },
+      {
+        name: 'billing-live',
+        sourceRoots: ['svc/src'],
+        collectors: [{ type: 'dotnet-coverage', mode: 'live', sessionId: 's1', container: 'compose:billing' }],
+      },
+      {
+        name: 'billing-def',
+        sourceRoots: ['svc/src'],
+        collectors: [{ type: 'dotnet-coverage', mode: 'deferred', reportPath: '.testchimp/dotnet/cobertura.xml' }],
+      },
+    ];
+    const out = createServerCollectors(comps, { lib: cLib, repoRoot: tmp, repoFiles: files, batchId: 'b-cont', env: { TESTCHIMP_COVERAGE_DIR: tmp }, cwd: tmp });
+    for (const c of out) await c.start();
+    assert.strictEqual(fs.existsSync(path.join(tmp, '.testchimp/dotnet/cobertura.xml')), false, 'deferred stale cobertura cleared');
+    const r0 = await out[0].collect();
+    const r1 = await out[1].collect();
+    const r2 = await out[2].collect();
+    assert.strictEqual(r0.status, 'OK');
+    assert.strictEqual(extractedCalls.length, 1);
+    assert.strictEqual(extractedCalls[0].container, 'compose:featureservice');
+    assert.strictEqual(r1.status, 'OK');
+    assert.strictEqual(dotnetCalls[0].container, 'compose:billing');
+    assert.deepStrictEqual(r2, { status: 'PENDING' });
+  });
 });

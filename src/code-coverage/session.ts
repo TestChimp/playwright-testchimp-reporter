@@ -209,7 +209,6 @@ export class CodeCoverageSession {
     private readonly repo: any,
     private readonly config: any,
     private readonly components: BrowserComponent[],
-    private readonly dirtyComponents: Set<string>,
     private readonly headSha: string,
     private readonly servers: ServerCollector[] = [],
     private readonly serverStartFailed: Set<string> = new Set(),
@@ -302,7 +301,7 @@ export class CodeCoverageSession {
         openedAtMillis: Date.now(),
       }), 15_000, 'batch_open');
       if (dirty.size) {
-        log(`[TestChimp] code coverage: uncommitted changes under ${[...dirty].join(', ')}; this batch is marked DIRTY and will not count. Commit first.`);
+        log(`[TestChimp] code coverage: uncommitted changes under ${[...dirty].join(', ')}; coverage is still counted. Functions whose bodies changed will not match the release until they are committed.`);
       }
       void resp;
     } catch (e) {
@@ -317,7 +316,6 @@ export class CodeCoverageSession {
     const failed = new Set<string>();
     const startShas = new Map<string, string | undefined>();
     for (const sv of servers) {
-      if (dirty.has(sv.component)) continue;
       try {
         // The commit the server is running is read before its counters are zeroed, and again before they are read.
         startShas.set(sv.key, await resolveServerSha(sv, head, env0, ctx));
@@ -327,7 +325,7 @@ export class CodeCoverageSession {
         log(`[TestChimp] code coverage: ${sv.type} for ${sv.component} could not start (${(e as Error).message}); it will be reported as not collected.`);
       }
     }
-    return new CodeCoverageSession(ctx, repo, config, components, dirty, head, servers, failed, startShas);
+    return new CodeCoverageSession(ctx, repo, config, components, head, servers, failed, startShas);
   }
 
   private async resolveBuildSha(c: BrowserComponent, tests: RawClientTest[]): Promise<string | undefined> {
@@ -428,10 +426,6 @@ export class CodeCoverageSession {
       }
       const shas = new Map<string, string>();
       for (const c of this.components) {
-        if (this.dirtyComponents.has(c.name)) {
-          results.set(`${c.name}|browser`, { status: 'CODE_COLLECTOR_DIRTY', buildSha: this.headSha });
-          continue;
-        }
         if (!clientFiles.length) {
           results.set(`${c.name}|browser`, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: '' });
           continue;
@@ -493,10 +487,6 @@ export class CodeCoverageSession {
     const out: { units: UnitEvidence[]; sha: string }[] = [];
     const scope = this.scope();
     for (const sv of this.servers) {
-      if (this.dirtyComponents.has(sv.component)) {
-        results.set(sv.key, { status: 'CODE_COLLECTOR_DIRTY', buildSha: this.headSha });
-        continue;
-      }
       if (this.serverStartFailed.has(sv.key)) {
         results.set(sv.key, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: '' });
         continue;

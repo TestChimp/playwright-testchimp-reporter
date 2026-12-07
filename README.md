@@ -98,7 +98,7 @@ Set these so the reporter can talk to TestChimp (env vars override programmatic 
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `TESTCHIMP_API_KEY` | Yes | API key for TestChimp. |
+| `TESTCHIMP_API_KEY` | Yes | API key for TestChimp. In CI, a restricted key from the **CI integration** template (Project Settings → Key management) is enough: it covers execution reporting, attachments, API operation and feature flag evidence, code coverage ingest, and smart-smoke selection. |
 | `TESTCHIMP_PROJECT_ID` | No | Legacy/optional; the backend resolves the project from the API key when omitted. |
 | `TESTCHIMP_TESTS_FOLDER` | No | Base folder for relative paths (default: `tests`). |
 | `TESTCHIMP_RELEASE` | No | Release/version identifier. |

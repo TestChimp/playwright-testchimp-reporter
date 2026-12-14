@@ -24,7 +24,7 @@ export interface ServerLib {
   jacocoReportXml(jar: string, exec: string, classes: string[], sources: string[], out: string): Promise<string>;
   dotnetSnapshot(sessionId: string, out: string, o: { reset: boolean; container?: string; cwd?: string }): Promise<void>;
   readCobertura(out: string): string;
-  parseJacocoXml(xml: string, resolve: (p: string) => string | null): Map<string, any>;
+  parseJacocoXml(xml: string, resolve: (p: string, sources?: string[]) => string | null): Map<string, any>;
   parseCoberturaXml(xml: string, resolve: (p: string, sources?: string[]) => string | null): Map<string, any>;
   v8ToLines(scripts: any[], opts: any): Promise<Map<string, any>>;
   normalizeSourcePath(raw: string, opts?: { repoRoot?: string; pathMap?: Record<string, string> }): string | null;
@@ -50,6 +50,9 @@ export interface ServerLib {
   RustProfileMismatchError?: new (...a: any[]) => Error;
   parseLcov?(text: string, resolve: (p: string) => string | null): Map<string, any>;
   dockerCopyOut?(selector: string, containerPath: string, hostDest: string, opts?: { cwd?: string }): Promise<void>;
+  /** Kotlin and Java report paths by declared package; present from @testchimp/code-coverage 0.4.0. */
+  readJvmPackage?(content: string | null | undefined): string | null;
+  resolveJvmSourceByPackage?(reportPath: string, candidates: string[], readPackage: (path: string) => string | null): string | null;
 }
 
 /** `liveBlobs`: git blob hash of the script text actually running, for files that run unbundled (no source map). */
@@ -76,6 +79,13 @@ interface Env {
   cwd: string;
   /** Concurrent runs share the server: do not zero its counters. */
   shared?: boolean;
+  /**
+   * Reads repo files as they are at the commit a collector's build is attributed to (git blobs, never the working
+   * tree). Without it, report paths that differ from the class package cannot be resolved.
+   */
+  git?: {
+    readFilesAtBuildSha(paths: string[], spec?: { from: string; var?: string; url?: string; jsonPath?: string }): Promise<Map<string, string>>;
+  };
 }
 
 export function gitBlobHash(text: string): string {
@@ -156,7 +166,10 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
       const n = idx++;
       const base = { component: comp.name, buildSha: c.buildSha };
       const pathMap = mergeMaps(e.lib, comp.pathMap, c.pathMap);
-      const resolve = makeReportPathResolver(e.lib, e.repoRoot, roots, e.repoFiles, pathMap);
+      const jvmIndex = e.git && c.type === 'jacoco-tcp'
+        ? createJvmPackageIndex(e.lib, roots, e.repoFiles, (paths) => e.git!.readFilesAtBuildSha(paths, c.buildSha))
+        : undefined;
+      const resolve = makeReportPathResolver(e.lib, e.repoRoot, roots, e.repoFiles, pathMap, jvmIndex);
       if (c.type === 'node-inspector') {
         const endpoints: string[] = c.endpoints ?? [];
         if (!endpoints.length) throw new Error(`component ${comp.name}: node-inspector needs "endpoints"`);
@@ -204,8 +217,9 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
         });
       } else if (c.type === 'jacoco-tcp') {
         const hasContainer = !!(c.container && c.containerClassesPath);
-        if (!c.endpoint || (!c.classesDir && !hasContainer)) {
-          throw new Error(`component ${comp.name}: jacoco-tcp needs "endpoint" and either "classesDir" or ("container" + "containerClassesPath")`);
+        const classesDirs: string[] = Array.isArray(c.classesDirs) ? c.classesDirs.filter((d: unknown) => typeof d === 'string' && d) : [];
+        if (!c.endpoint || (!c.classesDir && !classesDirs.length && !hasContainer)) {
+          throw new Error(`component ${comp.name}: jacoco-tcp needs "endpoint" and either "classesDir", "classesDirs" or ("container" + "containerClassesPath")`);
         }
         const group = `jacoco|${normalizeEndpoint(c.endpoint)}`;
         out.push({
@@ -231,12 +245,22 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
                 ),
               );
             } else {
-              if (!c.classesDir) {
+              if (!c.classesDir && !classesDirs.length) {
                 throw new Error(`component ${comp.name}: @testchimp/code-coverage is too old for container class extraction; upgrade it or set classesDir`);
               }
-              const classes = path.resolve(e.repoRoot, c.classesDir);
-              if (!fs.existsSync(classes)) throw new Error(`classesDir ${c.classesDir} does not exist; build before the run`);
-              classfiles = [classes];
+              if (!classesDirs.length) {
+                const classes = path.resolve(e.repoRoot, c.classesDir);
+                if (!fs.existsSync(classes)) throw new Error(`classesDir ${c.classesDir} does not exist; build before the run`);
+                classfiles = [classes];
+              } else {
+                // The JaCoCo CLI fails hard on a missing --classfiles dir, and a Kotlin-only module has no build/classes/java/main.
+                const wanted = [...new Set([...(c.classesDir ? [c.classesDir as string] : []), ...classesDirs])];
+                const present = wanted.filter((d) => fs.existsSync(path.resolve(e.repoRoot, d)));
+                const missing = wanted.filter((d) => !present.includes(d));
+                if (!present.length) throw new Error(missingClassDirsError(wanted));
+                if (missing.length) console.log(`[TestChimp] code coverage: ${comp.name}: ${skippedClassDirsMessage(missing)}`);
+                classfiles = present.map((d) => path.resolve(e.repoRoot, d));
+              }
             }
             const exec = await once(`${group}|dump`, async () => {
               const jar = await e.lib.ensureJacocoCli();
@@ -249,7 +273,20 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
             // Unique XML per collector (component + index): shared jacoco endpoints must not overwrite each other.
             const xmlName = `${comp.name.replace(/[^A-Za-z0-9._-]+/g, '_')}-${n}.xml`;
             const xml = await e.lib.jacocoReportXml(jar, exec as string, classfiles, sources, path.join(dir(group), xmlName));
-            return { status: 'OK', cov: e.lib.parseJacocoXml(xml, resolve) };
+            // A report path is built from the class package, which can differ from the folder. Parse once; for the
+            // paths no root join can place, look at the declared packages of same-named repo files (read from git at
+            // the build commit), then parse again.
+            const unresolved = new Set<string>();
+            let cov = e.lib.parseJacocoXml(xml, (p, s) => {
+              const hit = resolve(p, s);
+              if (!hit) unresolved.add(p);
+              return hit;
+            });
+            if (unresolved.size && jvmIndex) {
+              await jvmIndex.prepare([...unresolved]);
+              cov = e.lib.parseJacocoXml(xml, resolve);
+            }
+            return { status: 'OK', cov };
           },
         });
       } else if (c.type === 'dotnet-coverage') {
@@ -484,6 +521,11 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
   return out;
 }
 
+/** Same wording in the CLI (`testchimp coverage collect`), so keep the two in step. */
+export const skippedClassDirsMessage = (missing: string[]): string => `skipped class dirs that do not exist: ${missing.join(', ')}`;
+export const missingClassDirsError = (configured: string[]): string =>
+  `none of the configured class dirs exists (${configured.join(', ')}); build before the run`;
+
 const tail = (text: string, max = 600): string => {
   const t = text.replace(/\s+/g, ' ').trim();
   return t.length > max ? `...${t.slice(-max)}` : t;
@@ -513,6 +555,61 @@ function explainRustError(lib: ServerLib, err: unknown): unknown {
   }
 }
 
+export interface JvmPackageIndex {
+  /** Reads the declared package of every same-named candidate of these report paths. Call before parsing again. */
+  prepare(reportPaths: string[]): Promise<void>;
+  /** The repo file for a report path that `prepare` has seen, or null. */
+  lookup(reportPath: string): string | null;
+}
+
+const underRoot = (file: string, root: string): boolean => {
+  const r = root.replace(/\/+$/, '');
+  return !r || r === '.' || file.startsWith(`${r}/`);
+};
+
+/**
+ * Package index for JaCoCo report paths whose folder differs from the class package (S10: legal in Kotlin, and
+ * possible in Java). Candidates are the repo files under the component roots with the report file's base name;
+ * `read` returns their contents from git at the build commit, never from the working tree.
+ */
+export function createJvmPackageIndex(
+  lib: Pick<ServerLib, 'readJvmPackage' | 'resolveJvmSourceByPackage'>,
+  roots: string[],
+  repoFiles: Set<string>,
+  read: (paths: string[]) => Promise<Map<string, string>>,
+): JvmPackageIndex | undefined {
+  if (!lib.readJvmPackage || !lib.resolveJvmSourceByPackage) return undefined;
+  const readPackage = lib.readJvmPackage.bind(lib);
+  const resolveByPackage = lib.resolveJvmSourceByPackage.bind(lib);
+  const byName = new Map<string, string[]>();
+  for (const f of repoFiles) {
+    if (!/\.(kt|java)$/.test(f) || !roots.some((r) => underRoot(f, r))) continue;
+    const name = f.slice(f.lastIndexOf('/') + 1);
+    const list = byName.get(name);
+    if (list) list.push(f);
+    else byName.set(name, [f]);
+  }
+  const packages = new Map<string, string | null>();
+  const resolved = new Map<string, string | null>();
+  const norm = (p: string) => p.replace(/\\/g, '/').replace(/^\/+/, '');
+  return {
+    async prepare(reportPaths) {
+      const wanted = [...new Set(reportPaths.map(norm))].filter((p) => /\.(kt|java)$/.test(p) && !resolved.has(p));
+      const need = new Set<string>();
+      for (const p of wanted) for (const f of byName.get(p.slice(p.lastIndexOf('/') + 1)) ?? []) if (!packages.has(f)) need.add(f);
+      if (need.size) {
+        const got = await read([...need]);
+        for (const f of need) packages.set(f, readPackage(got.get(f)));
+      }
+      for (const p of wanted) {
+        const cands = byName.get(p.slice(p.lastIndexOf('/') + 1)) ?? [];
+        resolved.set(p, resolveByPackage(p, cands, (f) => packages.get(f) ?? null));
+      }
+    },
+    lookup: (p) => resolved.get(norm(p)) ?? null,
+  };
+}
+
 /** Maps a report path (`com/acme/Foo.java`, an absolute build path, ...) onto a repo file under the component's roots. */
 export function makeReportPathResolver(
   lib: Pick<ServerLib, 'normalizeSourcePath'>,
@@ -520,6 +617,7 @@ export function makeReportPathResolver(
   roots: string[],
   repoFiles: Set<string>,
   pathMap?: Record<string, string>,
+  packageIndex?: Pick<JvmPackageIndex, 'lookup'>,
 ): (p: string, sources?: string[]) => string | null {
   return (p, sources) => {
     const candidatesToTry = [p, ...(sources ?? []).map((s) => `${s.replace(/\/+$/, '')}/${p.replace(/^\/+/, '')}`)];
@@ -550,6 +648,8 @@ export function makeReportPathResolver(
         }
       }
     }
+    // Kotlin and Java name the report path after the class package, not the folder.
+    if (packageIndex && /\.(kt|java)$/.test(rel)) return packageIndex.lookup(rel);
     return null;
   };
 }

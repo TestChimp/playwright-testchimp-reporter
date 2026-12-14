@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.0
+
+- Kotlin backend code coverage through the existing `jacoco-tcp` collector. It needs `@testchimp/code-coverage` 0.4.0 or later.
+  - `classesDirs`: a list of class directories (for example `build/classes/kotlin/main` and `build/classes/java/main`). Directories that do not exist are skipped with one log line, because a Kotlin-only module has no Java class directory and the JaCoCo report fails on a missing one. The batch fails for that collector only when none of them exists. `classesDir` works as before.
+  - A Kotlin or Java report path comes from the class package, not the folder, so a file whose folder does not match its `package` line used to lose its evidence. When no source root explains a report path, the reporter now reads the `package` line of the repo files with that base name, from git at the build commit and never from the working tree, and uses the one that matches. A file with no `package` line is the default package. An ambiguous match is not attributed.
+  - The JaCoCo report CLI is now 0.8.14 (through `@testchimp/code-coverage` 0.4.0), so executed Kotlin `inline` functions are credited.
+
 ## 0.7.0
 
 - Rust backend code coverage: a `rust-llvm-cov` server collector for change coverage. It needs `@testchimp/code-coverage` 0.3.0 or later, and a server built with `-C instrument-coverage`.

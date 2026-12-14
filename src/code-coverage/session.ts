@@ -266,6 +266,27 @@ export class CodeCoverageSession {
     const servers = createServerCollectors(config.components as any[], {
       lib: ctx.lib as any, repoRoot: repo.root, repoFiles, batchId: ctx.batchId, env: env0, cwd: ctx.cwd ?? process.cwd(),
       shared: /^(1|true)$/i.test((env0.TESTCHIMP_COVERAGE_SHARED || '').trim()),
+      git: {
+        // Report path resolution reads sources at the commit the build is attributed to, never the working tree.
+        async readFilesAtBuildSha(paths, spec) {
+          const wanted = await resolveServerSha({ buildSha: spec } as ServerCollector, head, env0, ctx);
+          const sha = wanted ? await repo.resolveCommit(wanted) : null;
+          if (!sha) return new Map();
+          const tree: Map<string, string> = await repo.lsTree(sha);
+          const blobOf = new Map<string, string>();
+          for (const p of paths) {
+            const b = tree.get(p);
+            if (b) blobOf.set(p, b);
+          }
+          const blobs: Map<string, string> = await repo.readBlobs([...blobOf.values()]);
+          const out = new Map<string, string>();
+          for (const [p, b] of blobOf) {
+            const text = blobs.get(b);
+            if (text !== undefined) out.set(p, text);
+          }
+          return out;
+        },
+      },
     });
     if (!components.length && !servers.length) {
       warn('no component has a collector in .testchimp/coverage.json');

@@ -1,6 +1,6 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
-const { makeReportPathResolver, createServerCollectors } = require('../dist/code-coverage/server-collectors.js');
+const { makeReportPathResolver, createServerCollectors, createJvmPackageIndex } = require('../dist/code-coverage/server-collectors.js');
 
 const files = new Set(['svc/src/main/java/com/acme/Foo.java', 'svc/src/app.ts', 'other/src/app.ts']);
 const lib = { normalizeSourcePath: (p) => (p.startsWith('/') ? p.replace('/repo/', '') : null) };
@@ -548,5 +548,163 @@ describe('makeReportPathResolver for Rust build paths', () => {
   it('does not attribute a bare file name', () => {
     const r = makeReportPathResolver(lib, '/repo', ['api'], rfiles);
     assert.strictEqual(r('/elsewhere/main.rs'), null);
+  });
+});
+
+describe('jacoco-tcp classesDirs and Kotlin report paths', () => {
+  const fs = require('fs'); const os = require('os'); const path = require('path');
+  let jvm;
+  try {
+    const libDir = process.env.TESTCHIMP_CODE_COVERAGE_LIB_DIR || path.join(__dirname, '..', '..', 'testchimp-code-coverage');
+    jvm = require(path.join(libDir, 'dist', 'index.cjs'));
+    if (!jvm.resolveJvmSourceByPackage) jvm = undefined;
+  } catch { jvm = undefined; }
+  const skip = !jvm && '@testchimp/code-coverage with resolveJvmSourceByPackage not available';
+
+  const logs = [];
+  const origLog = console.log;
+  const quiet = () => { logs.length = 0; console.log = (...a) => logs.push(a.join(' ')); };
+  const loud = () => { console.log = origLog; };
+
+  const mkRepo = (dirs) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-kt-'));
+    for (const d of dirs) fs.mkdirSync(path.join(tmp, d), { recursive: true });
+    return tmp;
+  };
+  const baseLib = (calls, over = {}) => ({
+    ...lib,
+    ensureJacocoCli: async () => '/fake/jacococli.jar',
+    jacocoDump: async () => {},
+    jacocoReportXml: async (_jar, _exec, classfiles, sources) => { calls.push({ classfiles, sources }); return '<report/>'; },
+    parseJacocoXml: () => new Map([['x.kt', {}]]),
+    ...over,
+  });
+  const comp = (extra) => [{ name: 'kt', sourceRoots: ['src/main/kotlin', 'src/main/java'], collectors: [{ type: 'jacoco-tcp', endpoint: '127.0.0.1:6300', ...extra }] }];
+  const run = async (tmp, l, extra, batchId = 'b-kt') => {
+    const out = createServerCollectors(comp(extra), { lib: l, repoRoot: tmp, repoFiles: new Set(), batchId, env: { TESTCHIMP_COVERAGE_DIR: tmp }, cwd: tmp });
+    await out[0].start();
+    return out[0].collect();
+  };
+
+  it('jacoco-tcp host passes every classesDirs entry to jacocoReportXml', async () => {
+    const tmp = mkRepo(['build/classes/kotlin/main', 'build/classes/java/main']);
+    const calls = [];
+    const r = await run(tmp, baseLib(calls), { classesDirs: ['build/classes/kotlin/main', 'build/classes/java/main'] });
+    assert.strictEqual(r.status, 'OK');
+    assert.deepStrictEqual(calls[0].classfiles, [path.join(tmp, 'build/classes/kotlin/main'), path.join(tmp, 'build/classes/java/main')]);
+  });
+
+  it('jacoco-tcp classesDirs skips a missing dir with one log line and fails when none exists', async () => {
+    const tmp = mkRepo(['build/classes/kotlin/main']);
+    const calls = [];
+    quiet();
+    try {
+      const r = await run(tmp, baseLib(calls), { classesDirs: ['build/classes/kotlin/main', 'build/classes/java/main', 'build/classes/scala/main'] }, 'b-kt-1');
+      assert.strictEqual(r.status, 'OK');
+      assert.deepStrictEqual(calls[0].classfiles, [path.join(tmp, 'build/classes/kotlin/main')]);
+      const skipped = logs.filter((l) => /skipped class dirs that do not exist/.test(l));
+      assert.strictEqual(skipped.length, 1);
+      assert.match(skipped[0], /build\/classes\/java\/main, build\/classes\/scala\/main/);
+    } finally { loud(); }
+    const none = mkRepo([]);
+    await assert.rejects(
+      run(none, baseLib([]), { classesDirs: ['build/classes/kotlin/main', 'build/classes/java/main'] }, 'b-kt-2'),
+      /none of the configured class dirs exists \(build\/classes\/kotlin\/main, build\/classes\/java\/main\)/,
+    );
+  });
+
+  it('jacoco-tcp classesDir (single) still fails with its own message when missing', async () => {
+    const tmp = mkRepo([]);
+    await assert.rejects(run(tmp, baseLib([]), { classesDir: 'build/classes' }, 'b-kt-3'), /classesDir build\/classes does not exist; build before the run/);
+    const ok = mkRepo(['build/classes']);
+    const calls = [];
+    await run(ok, baseLib(calls), { classesDir: 'build/classes' }, 'b-kt-4');
+    assert.deepStrictEqual(calls[0].classfiles, [path.join(ok, 'build/classes')]);
+  });
+
+  it('report path falls back to package index for .kt, reading git blobs and not the working tree', { skip }, async () => {
+    const tmp = mkRepo(['build/classes/kotlin/main']); // no source files on disk at all
+    const repoFiles = new Set(['src/main/kotlin/ord/Foo.kt', 'src/main/kotlin/bill/Foo.kt', 'src/main/kotlin/other/Mismatch.kt']);
+    const reads = [];
+    const git = {
+      readFilesAtBuildSha: async (paths) => {
+        reads.push(paths.slice().sort());
+        const text = {
+          'src/main/kotlin/ord/Foo.kt': 'package com.acme.orders\nclass Foo',
+          'src/main/kotlin/bill/Foo.kt': 'package com.acme.billing\nclass Foo',
+          'src/main/kotlin/other/Mismatch.kt': '@file:JvmName("M")\npackage com.acme.billing;\nclass M',
+        };
+        return new Map(paths.filter((p) => text[p]).map((p) => [p, text[p]]));
+      },
+    };
+    let seen;
+    const l = {
+      ...lib, ...jvm,
+      normalizeSourcePath: () => null,
+      verifiedJar: (j) => j,
+      ensureJacocoCli: async () => '/fake/jacococli.jar',
+      jacocoDump: async () => {},
+      jacocoReportXml: async () => '<report/>',
+      parseJacocoXml: (_xml, resolve) => {
+        seen = ['com/acme/orders/Foo.kt', 'com/acme/billing/Mismatch.kt', 'com/acme/billing/Foo.kt', 'com/acme/Missing.kt'].map((p) => [p, resolve(p)]);
+        return new Map(seen.filter(([, v]) => v).map(([, v]) => [v, {}]));
+      },
+    };
+    const out = createServerCollectors(comp({ classesDirs: ['build/classes/kotlin/main'] }), { lib: l, repoRoot: tmp, repoFiles, batchId: 'b-kt-5', env: {}, cwd: tmp, git });
+    await out[0].start();
+    const r = await out[0].collect();
+    assert.strictEqual(r.status, 'OK');
+    assert.deepStrictEqual(Object.fromEntries(seen), {
+      'com/acme/orders/Foo.kt': 'src/main/kotlin/ord/Foo.kt',
+      'com/acme/billing/Mismatch.kt': 'src/main/kotlin/other/Mismatch.kt',
+      'com/acme/billing/Foo.kt': 'src/main/kotlin/bill/Foo.kt',
+      'com/acme/Missing.kt': null,
+    });
+    assert.ok(reads.length >= 1, 'candidates were read through the git reader');
+    assert.ok(reads.flat().every((p) => repoFiles.has(p)));
+    assert.ok(!reads.flat().some((p) => /Missing/.test(p)), 'no candidate with that base name, nothing read for it');
+  });
+
+  it('report path falls back to package index for .kt (resolver level)', { skip }, async () => {
+    const files2 = new Set(['src/main/kotlin/ord/Foo.kt', 'src/main/kotlin/bill/Foo.kt']);
+    const content = { 'src/main/kotlin/ord/Foo.kt': 'package com.acme.orders', 'src/main/kotlin/bill/Foo.kt': 'package com.acme.billing' };
+    const index = createJvmPackageIndex(jvm, ['src/main/kotlin'], files2, async (paths) => new Map(paths.map((p) => [p, content[p]])));
+    const r = makeReportPathResolver(lib, '/repo', ['src/main/kotlin'], files2, undefined, index);
+    assert.strictEqual(r('com/acme/orders/Foo.kt'), null, 'not prepared yet');
+    await index.prepare(['com/acme/orders/Foo.kt']);
+    assert.strictEqual(r('com/acme/orders/Foo.kt'), 'src/main/kotlin/ord/Foo.kt');
+    assert.strictEqual(r('com/acme/billing/Foo.kt'), null, 'billing was not prepared');
+  });
+
+  it('default package .kt resolves from the roots, and from a sub folder through the package index', { skip }, async () => {
+    const files2 = new Set(['src/main/kotlin/NoPackage.kt', 'src/main/kotlin/util/Helper.kt', 'src/main/kotlin/util/Other.kt']);
+    const content = {
+      'src/main/kotlin/NoPackage.kt': 'fun top() {}',
+      'src/main/kotlin/util/Helper.kt': '// no package\nfun help() {}',
+      'src/main/kotlin/util/Other.kt': 'package com.acme.util\nfun o() {}',
+    };
+    const index = createJvmPackageIndex(jvm, ['src/main/kotlin'], files2, async (paths) => new Map(paths.map((p) => [p, content[p]])));
+    const r = makeReportPathResolver(lib, '/repo', ['src/main/kotlin'], files2, undefined, index);
+    assert.strictEqual(r('NoPackage.kt'), 'src/main/kotlin/NoPackage.kt', 'root join, no index needed');
+    assert.strictEqual(r('Helper.kt'), null);
+    await index.prepare(['Helper.kt', 'Other.kt']);
+    assert.strictEqual(r('Helper.kt'), 'src/main/kotlin/util/Helper.kt');
+    assert.strictEqual(r('Other.kt'), null, 'a file with a package is not the default package');
+  });
+
+  it('the package index only looks under the component roots, and .java works too', { skip }, async () => {
+    const files2 = new Set(['svc/src/main/java/x/Foo.java', 'elsewhere/Foo.java']);
+    const read = async (paths) => new Map(paths.map((p) => [p, 'package com.acme;']));
+    const index = createJvmPackageIndex(jvm, ['svc/src/main/java'], files2, read);
+    await index.prepare(['com/acme/Foo.java']);
+    assert.strictEqual(index.lookup('com/acme/Foo.java'), 'svc/src/main/java/x/Foo.java');
+  });
+
+  it('Go and Rust path resolution is unchanged by the package index', () => {
+    const goFiles = new Set(['svc/main.go', 'svc/internal/a.go']);
+    const r = makeReportPathResolver(lib, '/repo', ['svc'], goFiles, undefined, { lookup: () => { throw new Error('must not be asked for .go'); } });
+    assert.strictEqual(r('internal/a.go'), 'svc/internal/a.go');
+    assert.strictEqual(r('nothing/b.go'), null);
+    assert.strictEqual(r('/x/y/z.rs'), null);
   });
 });

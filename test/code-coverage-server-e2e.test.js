@@ -235,4 +235,42 @@ describe('server code coverage end to end', { skip: !lib && 'code-coverage lib n
     assert.equal(close.collectors.find((c) => c.collectorType === 'go-cover').status, 'CODE_COLLECTOR_NOT_COLLECTED');
     assert.ok(logs.some((l) => /409/.test(l)), 'the helper message is logged');
   });
+  it('reports a rust-llvm-cov collector as NOT_COLLECTED when the helper refuses the reset (409)', async (t) => {
+    if (!lib.helperReset || !lib.rustProfrawToLcov) return t.skip('code-coverage lib has no rust-llvm-cov support');
+    const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tc-rs-409-')));
+    const git = (...a) => execFileSync('git', a, { cwd: repo, encoding: 'utf8' });
+    fs.mkdirSync(path.join(repo, 'api/src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.testchimp'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'api/Cargo.toml'), '[package]\nname = "api"\nversion = "0.1.0"\nedition = "2021"\n');
+    fs.writeFileSync(path.join(repo, 'api/src/main.rs'), 'fn a() -> i32 {\n    1\n}\n\nfn main() {\n    a();\n}\n');
+    const helper = require('http').createServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/testchimp/cover/reset') {
+        res.writeHead(409, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'counters cannot be reset: binary not built with -C instrument-coverage' }));
+      } else { res.writeHead(404); res.end(); }
+    });
+    await new Promise((r) => helper.listen(0, '127.0.0.1', r));
+    t.after(() => helper.close());
+    fs.writeFileSync(path.join(repo, '.testchimp/coverage.json'), JSON.stringify({
+      schemaVersion: 1,
+      components: [{ name: 'api', sourceRoots: ['api'], collectors: [{ type: 'rust-llvm-cov', endpoint: `127.0.0.1:${helper.address().port}`, binary: 'api/target/debug/api' }] }],
+    }));
+    git('init', '-q'); git('config', 'user.email', 't@t'); git('config', 'user.name', 't');
+    git('add', '-A'); git('commit', '-q', '-m', 'init');
+    const calls = [];
+    const api = {
+      codeCoverageBatchOpen: async (b) => { calls.push(['open', b]); return {}; },
+      codeCoverageBatchClose: async (b) => { calls.push(['close', b]); return {}; },
+      ingestCodeFunctionEvidence: async (b) => { calls.push(['evidence', b]); },
+      ingestCodeTestEvidence: async (b) => { calls.push(['tests', b]); },
+    };
+    const logs = [];
+    const session = await CodeCoverageSession.begin({ api, lib, batchId: 'rs-409', cwd: repo, env: { TESTCHIMP_COVERAGE_DIR: path.join(repo, '.testchimp/coverage') }, log: (l) => logs.push(l) });
+    assert.ok(session, 'the run is not failed by the refused reset');
+    await session.finish();
+    assert.equal(calls.filter((c) => c[0] === 'evidence').length, 0);
+    const close = calls.find((c) => c[0] === 'close')[1];
+    assert.equal(close.collectors.find((c) => c.collectorType === 'rust-llvm-cov').status, 'CODE_COLLECTOR_NOT_COLLECTED');
+    assert.ok(logs.some((l) => /409/.test(l)), 'the helper message is logged');
+  });
 });

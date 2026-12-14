@@ -281,3 +281,272 @@ describe('go-cover collector', () => {
     );
   });
 });
+
+describe('rust-llvm-cov collector', () => {
+  const fs = require('fs'); const os = require('os'); const path = require('path');
+  const rustFiles = new Set(['Cargo.toml', 'api/src/main.rs', 'api/src/lib.rs', 'api/target/debug/api']);
+  const RUST_NAMES = /^[A-Za-z0-9._-]+\.profraw$/;
+  const TOOLS = { profdata: '/tools/llvm-profdata', cov: '/tools/llvm-cov' };
+  const LCOV = 'TN:\nSF:/app/src/main.rs\nFN:3,main\nFNDA:1,main\nDA:3,1\nend_of_record\n';
+
+  class RustProfileMismatchError extends Error {
+    constructor(llvmText, cause) { super(`Rust coverage profile unusable: ${cause}. llvm said: ${llvmText}`); this.name = 'RustProfileMismatchError'; this.cause = cause; this.llvmText = llvmText; }
+  }
+  const mkLib = (calls, over = {}) => ({
+    ...lib,
+    RUST_SNAPSHOT_NAMES: RUST_NAMES,
+    RustProfileMismatchError,
+    helperReset: async (ep) => { calls.push(['reset', ep]); },
+    helperSnapshot: async (ep, dest, re) => {
+      calls.push(['snapshot', ep, dest, re === RUST_NAMES]);
+      fs.mkdirSync(dest, { recursive: true });
+      // A name that starts with "-" would be read as an option by llvm if it were passed unqualified.
+      for (const n of ['-weird-1.profraw', 'snapshot-2.profraw']) fs.writeFileSync(path.join(dest, n), 'x');
+      return ['-weird-1.profraw', 'snapshot-2.profraw'];
+    },
+    findLlvmTools: async (o) => { calls.push(['tools', o && o.cwd]); return TOOLS; },
+    rustProfrawToLcov: async (profraws, binary, workDir, o) => {
+      calls.push(['lcov', profraws.slice(), binary, workDir, o && o.tools, profraws.every((p) => path.isAbsolute(p) && fs.existsSync(p))]);
+      return LCOV;
+    },
+    parseLcov: (text, resolve) => new Map([[resolve('/app/src/main.rs'), { text }]]),
+    ...over,
+  });
+  const tmpRepo = () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-rs-'));
+    fs.mkdirSync(path.join(tmp, 'api/target/debug'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'api/target/debug/api'), 'bin');
+    return tmp;
+  };
+  const envFor = (l, tmp, extra = {}) => ({ lib: l, repoRoot: tmp, repoFiles: rustFiles, batchId: 'r1', env: { TESTCHIMP_COVERAGE_DIR: tmp }, cwd: tmp, ...extra });
+  const comp = (c, name = 'api') => ({ name, sourceRoots: ['api'], collectors: [{ type: 'rust-llvm-cov', binary: 'api/target/debug/api', ...c }] });
+
+  it('rust live: reset, snapshot, lcov', async () => {
+    const calls = []; const tmp = tmpRepo();
+    const [col] = createServerCollectors([comp({ endpoint: 'localhost:7200' })], envFor(mkLib(calls), tmp));
+    assert.strictEqual(col.type, 'rust-llvm-cov');
+    assert.strictEqual(col.endpoint, 'localhost:7200');
+    assert.strictEqual(col.resetCapable, true);
+    await col.start();
+    assert.deepStrictEqual(calls, [['reset', 'localhost:7200']]);
+    const r = await col.collect();
+    assert.strictEqual(r.status, 'OK');
+    assert.deepStrictEqual([...r.cov.keys()], ['api/src/main.rs'], 'the build machine path /app/src/main.rs maps to the repo file');
+    assert.deepStrictEqual(calls.slice(1).map((c) => c[0]), ['snapshot', 'tools', 'lcov']);
+    assert.strictEqual(calls[1][3], true, 'snapshot uses RUST_SNAPSHOT_NAMES');
+    assert.strictEqual(calls[2][1], tmp, 'the llvm tools are looked up from the project cwd');
+    const [, profraws, binary, workDir, tools, absoluteAndPresent] = calls[3];
+    assert.deepStrictEqual(tools, TOOLS, 'the tools found for the project are passed to the converter');
+    assert.strictEqual(binary, path.join(tmp, 'api/target/debug/api'), 'binary is resolved against the repo root');
+    assert.strictEqual(absoluteAndPresent, true, 'every profile path is absolute');
+    assert.deepStrictEqual(profraws.map((p) => path.basename(p)).sort(), ['-weird-1.profraw', 'snapshot-2.profraw']);
+    assert.ok(profraws.every((p) => path.dirname(p) === path.dirname(profraws[0])));
+    assert.ok(!fs.existsSync(path.dirname(profraws[0])), 'the profile dir is removed after the batch');
+    assert.ok(!fs.existsSync(workDir), 'the work dir is removed too');
+  });
+
+  it('rust live: shared environment skips reset and is not reset-capable', async () => {
+    const calls = []; const tmp = tmpRepo();
+    const [col] = createServerCollectors([comp({ endpoint: 'localhost:7200' })], envFor(mkLib(calls), tmp, { shared: true }));
+    assert.strictEqual(col.resetCapable, false);
+    await col.start();
+    assert.deepStrictEqual(calls, []);
+  });
+
+  it('rust live: two components on one endpoint reset, snapshot and convert once', async () => {
+    const calls = []; const tmp = tmpRepo();
+    const out = createServerCollectors([comp({ endpoint: 'localhost:7200' }, 'a'), comp({ endpoint: '127.0.0.1:7200' }, 'b')], envFor(mkLib(calls), tmp));
+    for (const c of out) await c.start();
+    for (const c of out) await c.collect();
+    for (const k of ['reset', 'snapshot', 'lcov']) assert.strictEqual(calls.filter((c) => c[0] === k).length, 1, k);
+  });
+
+  it('rust live: each endpoint gets its own fresh profile dir', async () => {
+    const calls = []; const tmp = tmpRepo();
+    const out = createServerCollectors([comp({ endpoint: 'localhost:7200' }, 'a'), comp({ endpoint: 'localhost:7201' }, 'b')], envFor(mkLib(calls), tmp));
+    for (const c of out) await c.collect();
+    const lcovs = calls.filter((c) => c[0] === 'lcov');
+    assert.strictEqual(lcovs.length, 2);
+    assert.notStrictEqual(path.dirname(lcovs[0][1][0]), path.dirname(lcovs[1][1][0]));
+  });
+
+  it('rust live: reset and snapshot calls for one endpoint never overlap', async () => {
+    const tmp = tmpRepo();
+    let active = 0, maxActive = 0;
+    const slow = (fn) => async (...a) => { active++; maxActive = Math.max(maxActive, active); await new Promise((r) => setTimeout(r, 20)); const v = await fn(...a); active--; return v; };
+    const base = mkLib([]);
+    const l = mkLib([], { helperReset: slow(async () => {}), helperSnapshot: slow(base.helperSnapshot) });
+    const [col] = createServerCollectors([comp({ endpoint: 'localhost:7200' })], envFor(l, tmp));
+    await Promise.all([col.start(), col.collect()]);
+    assert.strictEqual(maxActive, 1);
+  });
+
+  it('rust live: reset 409 marks the collector failed', async () => {
+    const tmp = tmpRepo();
+    class HelperError extends Error { constructor(m, s) { super(m); this.name = 'HelperError'; this.status = s; } }
+    const msg = 'cover helper reset at localhost:7200 failed (409): counters cannot be reset: profile runtime not linked';
+    const l = mkLib([], { helperReset: async () => { throw new HelperError(msg, 409); } });
+    const [col] = createServerCollectors([comp({ endpoint: 'localhost:7200' })], envFor(l, tmp));
+    await assert.rejects(() => col.start(), (e) => e.message === msg);
+  });
+
+  it('rust live: container build copies the binary out once per group and cleans up', async () => {
+    const calls = []; const tmp = tmpRepo();
+    const copies = [];
+    const l = mkLib(calls, {
+      dockerCopyOut: async (container, cpath, dest, o) => { copies.push([container, cpath, dest, o && o.cwd]); fs.writeFileSync(dest, 'bin'); },
+    });
+    const cc = { endpoint: 'localhost:7200', binary: undefined, container: 'api', containerBinaryPath: '/app/target/release/api' };
+    const out = createServerCollectors([comp(cc, 'a'), comp(cc, 'b')], envFor(l, tmp));
+    for (const c of out) await c.start();
+    for (const c of out) await c.collect();
+    assert.strictEqual(copies.length, 1);
+    assert.deepStrictEqual([copies[0][0], copies[0][1]], ['api', '/app/target/release/api']);
+    assert.ok(path.isAbsolute(copies[0][2]) && path.basename(copies[0][2]) === 'binary');
+    const lcov = calls.find((c) => c[0] === 'lcov');
+    assert.strictEqual(lcov[2], copies[0][2], 'llvm reads the copied binary');
+    assert.ok(!fs.existsSync(copies[0][2]), 'the copied binary is removed after the batch');
+  });
+
+  it('rust live: a missing host binary fails with a build hint', async () => {
+    const tmp = tmpRepo();
+    const [col] = createServerCollectors([comp({ endpoint: 'localhost:7200', binary: 'api/target/debug/missing' })], envFor(mkLib([]), tmp));
+    await assert.rejects(() => col.collect(), /binary api\/target\/debug\/missing does not exist; build it with -C instrument-coverage before the run/);
+  });
+
+  it('rust live: cleans the profile dir when conversion fails', async () => {
+    const tmp = tmpRepo(); let seen;
+    const l = mkLib([], { rustProfrawToLcov: async (p) => { seen = path.dirname(p[0]); throw new Error('boom'); } });
+    const [col] = createServerCollectors([comp({ endpoint: 'localhost:7200' })], envFor(l, tmp));
+    await assert.rejects(() => col.collect(), /boom/);
+    assert.ok(!fs.existsSync(seen));
+  });
+
+  it('rust live: mismatch error message', async () => {
+    const tmp = tmpRepo();
+    const l = mkLib([], { rustProfrawToLcov: async () => { throw new RustProfileMismatchError("error: failed to load coverage: 'm.profdata': Missing binary ID: 1f32", 'binary-mismatch'); } });
+    const [col] = createServerCollectors([comp({ endpoint: 'localhost:7200' })], envFor(l, tmp));
+    await assert.rejects(() => col.collect(), (e) => e.message === 'the binary does not match the running server (rebuild, or point "binary"/"containerBinaryPath" at the binary that is running)');
+  });
+
+  describe('rust live: other mismatch causes have their own message', () => {
+    const cases = [
+      ['version-mismatch', 'raw profile version mismatch: Profile uses raw profile format version = 9; expected version = 10', [/different rustc/, /rustup component add llvm-tools-preview/, /LLVM_PROFDATA/, /LLVM_COV/, /container/, /same rustc version/, /expected version = 10/]],
+      ['not-instrumented', 'error: no coverage data found', [/-C instrument-coverage/, /no coverage data found/]],
+      ['no-profile', 'error: no profile can be merged', [/no profile/i, /empty/, /no profile can be merged/]],
+      ['other', 'error: something unexpected in llvm', [/could not read the coverage profile/, /something unexpected in llvm/]],
+    ];
+    const seen = new Set(['the binary does not match the running server (rebuild, or point "binary"/"containerBinaryPath" at the binary that is running)']);
+    for (const [cause, text, res] of cases) {
+      it(cause, async () => {
+        const tmp = tmpRepo();
+        const l = mkLib([], { rustProfrawToLcov: async () => { throw new RustProfileMismatchError(text, cause); } });
+        const [col] = createServerCollectors([comp({ endpoint: 'localhost:7200' })], envFor(l, tmp));
+        let msg;
+        await assert.rejects(() => col.collect(), (e) => { msg = e.message; return true; });
+        for (const re of res) assert.match(msg, re);
+        assert.ok(!seen.has(msg), 'message differs from every other cause');
+        seen.add(msg);
+      });
+    }
+    it('a toolchain without --check-binary-ids is told to upgrade', async () => {
+      const tmp = tmpRepo();
+      const l = mkLib([], { rustProfrawToLcov: async () => { throw new RustProfileMismatchError("llvm-cov: Unknown command line argument '--check-binary-ids'.", 'other'); } });
+      const [col] = createServerCollectors([comp({ endpoint: 'localhost:7200' })], envFor(l, tmp));
+      await assert.rejects(() => col.collect(), /needs a newer Rust toolchain/);
+    });
+    it('keeps only the tail of a long llvm message', async () => {
+      const tmp = tmpRepo();
+      const long = `${'x'.repeat(3000)} THE-END`;
+      const l = mkLib([], { rustProfrawToLcov: async () => { throw new RustProfileMismatchError(long, 'other'); } });
+      const [col] = createServerCollectors([comp({ endpoint: 'localhost:7200' })], envFor(l, tmp));
+      await assert.rejects(() => col.collect(), (e) => /THE-END/.test(e.message) && e.message.length < 1500);
+    });
+    it('other errors pass through unchanged', async () => {
+      const tmp = tmpRepo();
+      const l = mkLib([], { findLlvmTools: async () => { throw new Error('llvm tools not found: rustup component add llvm-tools-preview'); } });
+      const [col] = createServerCollectors([comp({ endpoint: 'localhost:7200' })], envFor(l, tmp));
+      await assert.rejects(() => col.collect(), (e) => e.message === 'llvm tools not found: rustup component add llvm-tools-preview');
+    });
+  });
+
+  it('rust deferred: PENDING and profraw cleanup', async () => {
+    const tmp = tmpRepo();
+    fs.mkdirSync(path.join(tmp, '.testchimp/rustcov'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, '.testchimp/rustcov/1234-abcd_0.profraw'), 'x');
+    fs.writeFileSync(path.join(tmp, '.testchimp/rustcov/other.profraw'), 'x');
+    fs.writeFileSync(path.join(tmp, '.testchimp/rustcov/notes.txt'), 'keep');
+    fs.mkdirSync(path.join(tmp, 'outside'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'outside/9-z_0.profraw'), 'x');
+    const calls = [];
+    const logs = [];
+    const orig = console.log; console.log = (...a) => logs.push(a.join(' '));
+    let out;
+    try {
+      out = createServerCollectors([comp({ mode: 'deferred', profileDir: '.testchimp/rustcov' }, 'a'), comp({ mode: 'deferred', profileDir: 'outside' }, 'b')], envFor(mkLib(calls), tmp));
+      await out[0].start(); await out[1].start();
+    } finally { console.log = orig; }
+    assert.strictEqual(out[0].endpoint, '');
+    assert.strictEqual(out[0].resetCapable, false);
+    assert.deepStrictEqual(fs.readdirSync(path.join(tmp, '.testchimp/rustcov')), ['notes.txt'], 'only profraw files are removed');
+    assert.ok(fs.existsSync(path.join(tmp, 'outside/9-z_0.profraw')), 'only .testchimp/ is cleared');
+    assert.ok(logs.some((l) => /outside \.testchimp\//.test(l)));
+    assert.deepStrictEqual(await out[0].collect(), { status: 'PENDING' });
+    assert.deepStrictEqual(calls, [], 'no helper or llvm call in deferred mode');
+  });
+
+  it('rust deferred: needs no helper and no endpoint, and tells how it is collected', async () => {
+    const tmp = tmpRepo();
+    const logs = [];
+    const orig = console.log; console.log = (...a) => logs.push(a.join(' '));
+    try {
+      const [col] = createServerCollectors([comp({ mode: 'deferred', profileDir: '.testchimp/rustcov' })], envFor(lib, tmp));
+      await col.start();
+    } finally { console.log = orig; }
+    const text = logs.join('\n');
+    assert.match(text, /exit gracefully/);
+    assert.match(text, /-C instrument-coverage/);
+  });
+
+  it('rust: an old @testchimp/code-coverage fails with an upgrade message', () => {
+    const tmp = tmpRepo();
+    assert.throws(
+      () => createServerCollectors([comp({ endpoint: 'localhost:7200' }, 'api')], envFor(lib, tmp)),
+      /component api: @testchimp\/code-coverage is too old for rust-llvm-cov; upgrade it/,
+    );
+  });
+
+  it('rust: live without endpoint and a collector without a binary are rejected', () => {
+    const tmp = tmpRepo();
+    assert.throws(() => createServerCollectors([comp({})], envFor(mkLib([]), tmp)), /rust-llvm-cov mode "live" needs "endpoint"/);
+    assert.throws(() => createServerCollectors([comp({ endpoint: 'localhost:7200', binary: undefined })], envFor(mkLib([]), tmp)), /needs "binary", or "container" together with "containerBinaryPath"/);
+  });
+});
+
+describe('makeReportPathResolver for Rust build paths', () => {
+  const rfiles = new Set(['api/src/main.rs', 'src/lib.rs', 'crates/core/src/lib.rs', 'crates/web/src/lib.rs']);
+  it('maps a container build path by its src/... suffix under the crate directory', () => {
+    const r = makeReportPathResolver(lib, '/repo', ['api'], rfiles);
+    assert.strictEqual(r('/app/src/main.rs'), 'api/src/main.rs');
+  });
+  it('maps it when the source root is the src directory itself', () => {
+    const r = makeReportPathResolver(lib, '/repo', ['src'], rfiles);
+    assert.strictEqual(r('/app/src/lib.rs'), 'src/lib.rs');
+    const r2 = makeReportPathResolver(lib, '/repo', ['api/src'], rfiles);
+    assert.strictEqual(r2('/app/src/main.rs'), 'api/src/main.rs');
+  });
+  it('maps workspace member paths by the longest matching suffix', () => {
+    const r = makeReportPathResolver(lib, '/repo', ['crates'], rfiles);
+    assert.strictEqual(r('/app/crates/core/src/lib.rs'), 'crates/core/src/lib.rs');
+    assert.strictEqual(r('/app/crates/web/src/lib.rs'), 'crates/web/src/lib.rs');
+  });
+  it('honours an explicit pathMap before any suffix guess', () => {
+    const l = { normalizeSourcePath: (p, o) => (o && o.pathMap && p.startsWith('/app/') ? 'crates/web/' + p.slice(5) : null) };
+    const r = makeReportPathResolver(l, '/repo', ['crates'], rfiles, { '/app': 'crates/web' });
+    assert.strictEqual(r('/app/src/lib.rs'), 'crates/web/src/lib.rs');
+  });
+  it('does not attribute a bare file name', () => {
+    const r = makeReportPathResolver(lib, '/repo', ['api'], rfiles);
+    assert.strictEqual(r('/elsewhere/main.rs'), null);
+  });
+});

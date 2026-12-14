@@ -38,6 +38,18 @@ export interface ServerLib {
   readGoModules?(files: Iterable<string>, read: (path: string) => string | null): Array<{ dir: string; module: string }>;
   makeGoImportPathResolver?(mods: Array<{ dir: string; module: string }>, repoFiles: Set<string>): (importPathFile: string) => string | null;
   parseGoCoverProfile?(text: string, resolve: (p: string) => string | null): Map<string, any>;
+  /** Rust (`rust-llvm-cov`); present in the @testchimp/code-coverage release that adds Rust support. */
+  RUST_SNAPSHOT_NAMES?: RegExp;
+  findLlvmTools?(opts?: { env?: NodeJS.ProcessEnv; cwd?: string }): Promise<{ profdata: string; cov: string }>;
+  rustProfrawToLcov?(
+    profraws: string[],
+    binary: string,
+    workDir: string,
+    opts?: { tools?: { profdata: string; cov: string } },
+  ): Promise<string>;
+  RustProfileMismatchError?: new (...a: any[]) => Error;
+  parseLcov?(text: string, resolve: (p: string) => string | null): Map<string, any>;
+  dockerCopyOut?(selector: string, containerPath: string, hostDest: string, opts?: { cwd?: string }): Promise<void>;
 }
 
 /** `liveBlobs`: git blob hash of the script text actually running, for files that run unbundled (no source map). */
@@ -357,6 +369,90 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
             },
           });
         }
+      } else if (c.type === 'rust-llvm-cov') {
+        const mode: 'live' | 'deferred' = c.mode === 'deferred' ? 'deferred' : 'live';
+        if (mode === 'deferred') {
+          if (!c.profileDir) throw new Error(`component ${comp.name}: rust-llvm-cov mode "deferred" needs "profileDir"`);
+          out.push({
+            ...base, key: `${comp.name}|rust-llvm-cov|${n}`, type: 'rust-llvm-cov', endpoint: '', resetCapable: false,
+            async start() {
+              // A fresh server per batch: the profile name is <pid>-<signature>_<n>.profraw, so a stale file from an
+              // earlier run would be merged into this batch. Only *.profraw files under .testchimp/ are ever removed.
+              const d = path.resolve(e.repoRoot, c.profileDir);
+              if (!d.startsWith(path.resolve(e.repoRoot, '.testchimp') + path.sep)) {
+                console.log(`[TestChimp] code coverage: ${comp.name} profileDir ${c.profileDir} is outside .testchimp/, so stale Rust profile files are not cleared automatically.`);
+              } else if (fs.existsSync(d)) {
+                for (const f of fs.readdirSync(d)) {
+                  if (/\.profraw$/.test(f)) fs.rmSync(path.join(d, f), { force: true });
+                }
+              }
+              // Rust writes nothing at startup, so an empty profile dir later means one of these three, never zero coverage.
+              console.log(`[TestChimp] code coverage: ${comp.name} (rust-llvm-cov, deferred) writes its profile when the server exits: the server must exit gracefully (SIGKILL or an unhandled SIGTERM writes nothing) and the binary must be built with -C instrument-coverage.`);
+            },
+            async collect() {
+              // The Rust server writes its profile when it exits; `testchimp coverage collect --batch <id>` reads it after that.
+              // An empty profileDir then is NOT zero coverage: it is reported as not collected (unclean exit, never ran, or not instrumented).
+              return { status: 'PENDING' };
+            },
+          });
+        } else {
+          const lib = e.lib;
+          if (!c.endpoint) throw new Error(`component ${comp.name}: rust-llvm-cov mode "live" needs "endpoint"`);
+          const hasContainer = !!(c.container && c.containerBinaryPath);
+          if (!c.binary && !hasContainer) throw new Error(`component ${comp.name}: rust-llvm-cov needs "binary", or "container" together with "containerBinaryPath"`);
+          if (!lib.helperReset || !lib.helperSnapshot || !lib.RUST_SNAPSHOT_NAMES || !lib.findLlvmTools || !lib.rustProfrawToLcov || !lib.parseLcov || (hasContainer && !lib.dockerCopyOut)) {
+            throw new Error(`component ${comp.name}: @testchimp/code-coverage is too old for rust-llvm-cov; upgrade it to the latest release`);
+          }
+          const { helperReset, helperSnapshot, RUST_SNAPSHOT_NAMES, findLlvmTools, rustProfrawToLcov, parseLcov } = lib;
+          const endpointKey = normalizeEndpoint(c.endpoint);
+          const group = `rust|${endpointKey}`;
+          // One snapshot and one conversion per endpoint and binary, shared by the components that list it.
+          const lcovKey = `${group}|lcov|${hasContainer ? `${c.container}:${c.containerBinaryPath}` : path.resolve(e.repoRoot, c.binary)}`;
+          out.push({
+            ...base, key: `${comp.name}|rust-llvm-cov|${n}`, type: 'rust-llvm-cov', endpoint: reportedEndpoint([c.endpoint]), resetCapable: !e.shared,
+            async start() {
+              // A reset the helper refuses (409) rejects here; the session then reports this collector as
+              // CODE_COLLECTOR_NOT_COLLECTED instead of failing the run. Resetting also zeroes the counters of startup
+              // code (main, runtime setup, initialisers), so in live mode those never count as covered for the batch.
+              // That is expected: it is not worked around. Use deferred mode if startup code must count.
+              await once(`${group}|start`, () => serialised(group, async () => {
+                if (!e.shared) await helperReset(c.endpoint);
+              }));
+            },
+            async collect() {
+              const lcov = await once(lcovKey, () => serialised(group, async () => {
+                const groupDir = dir(`${group}|${n}`);
+                fs.mkdirSync(groupDir, { recursive: true });
+                // A fresh directory per endpoint and batch, never reused: stale profiles from another run or collector
+                // would be merged in. Everything is removed afterwards, including a binary copied out of a container.
+                const work = fs.mkdtempSync(path.join(groupDir, 'rust-'));
+                try {
+                  const profDir = path.resolve(work, 'profile');
+                  await helperSnapshot(c.endpoint, profDir, RUST_SNAPSHOT_NAMES);
+                  // Absolute paths: llvm reads an argument starting with "-" as an option.
+                  const profraws = fs.readdirSync(profDir).filter((f) => RUST_SNAPSHOT_NAMES.test(f)).sort().map((f) => path.resolve(profDir, f));
+                  let binary: string;
+                  if (hasContainer) {
+                    binary = path.resolve(work, 'binary');
+                    await lib.dockerCopyOut!(c.container, c.containerBinaryPath, binary, { cwd: e.repoRoot });
+                  } else {
+                    binary = path.resolve(e.repoRoot, c.binary);
+                    if (!fs.existsSync(binary)) throw new Error(`binary ${c.binary} does not exist; build it with -C instrument-coverage before the run`);
+                  }
+                  // The llvm tools must come from the toolchain that built the binary: look them up from the project
+                  // directory so a project's rust-toolchain.toml is honoured (the library function takes no cwd).
+                  const tools = await findLlvmTools({ env: { ...process.env, ...e.env }, cwd: e.cwd });
+                  return await rustProfrawToLcov(profraws, binary, path.resolve(work, 'out'), { tools });
+                } catch (err) {
+                  throw explainRustError(lib, err);
+                } finally {
+                  fs.rmSync(work, { recursive: true, force: true });
+                }
+              }));
+              return { status: 'OK', cov: parseLcov(lcov, resolve) };
+            },
+          });
+        }
       } else if (c.type === 'coverage-py') {
         out.push({
           ...base, key: `${comp.name}|coverage-py|${n}`, type: 'coverage-py', endpoint: '', resetCapable: false,
@@ -388,6 +484,35 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
   return out;
 }
 
+const tail = (text: string, max = 600): string => {
+  const t = text.replace(/\s+/g, ' ').trim();
+  return t.length > max ? `...${t.slice(-max)}` : t;
+};
+
+/** Turns a Rust profile error into a message that says what to fix. Anything that is not a profile mismatch passes through. */
+function explainRustError(lib: ServerLib, err: unknown): unknown {
+  const ctor = lib.RustProfileMismatchError;
+  const isMismatch = (ctor && err instanceof ctor) || (err as Error)?.name === 'RustProfileMismatchError';
+  if (!isMismatch) return err;
+  const cause = (err as any).cause as string | undefined;
+  const llvm = tail(String((err as any).llvmText ?? (err as Error).message));
+  switch (cause) {
+    case 'binary-mismatch':
+      return new Error('the binary does not match the running server (rebuild, or point "binary"/"containerBinaryPath" at the binary that is running)');
+    case 'version-mismatch':
+      return new Error(`the llvm tools come from a different rustc than the one that built the binary. Install the tools of that toolchain with "rustup component add llvm-tools-preview" (same toolchain, for example via rust-toolchain.toml), or point LLVM_PROFDATA and LLVM_COV at its llvm-profdata and llvm-cov. For a container build, the host needs the same rustc version as the container. llvm said: ${llvm}`);
+    case 'not-instrumented':
+      return new Error(`the binary has no coverage data: it was not built with -C instrument-coverage. llvm said: ${llvm}`);
+    case 'no-profile':
+      return new Error(`llvm found no usable profile to merge: the helper snapshot was empty or unreadable, so the server is probably not running a binary built with -C instrument-coverage, or the helper is not linked into it. llvm said: ${llvm}`);
+    default:
+      if (/check-binary-ids/i.test(llvm)) {
+        return new Error(`the llvm-cov of this toolchain does not support --check-binary-ids, which the collector needs, so it needs a newer Rust toolchain to build the binary and provide the llvm tools. llvm said: ${llvm}`);
+      }
+      return new Error(`llvm could not read the coverage profile. llvm said: ${llvm}`);
+  }
+}
+
 /** Maps a report path (`com/acme/Foo.java`, an absolute build path, ...) onto a repo file under the component's roots. */
 export function makeReportPathResolver(
   lib: Pick<ServerLib, 'normalizeSourcePath'>,
@@ -415,6 +540,14 @@ export function makeReportPathResolver(
       for (const r of roots) {
         const cand = [r.replace(/\/+$/, ''), suffix].filter(Boolean).join('/');
         if (repoFiles.has(cand)) return cand;
+        // A root that is itself the `src` directory (sourceRoots: ["api/src"]) while the report path is `/app/src/main.rs`:
+        // the suffix starts with the root's own last segment, so look beside it, not under it.
+        const trimmed = r.replace(/\/+$/, '');
+        const last = trimmed.slice(trimmed.lastIndexOf('/') + 1);
+        if (last && parts[i] === last && i < parts.length - 1) {
+          const beside = [trimmed.slice(0, Math.max(0, trimmed.length - last.length)).replace(/\/+$/, ''), suffix].filter(Boolean).join('/');
+          if (repoFiles.has(beside)) return beside;
+        }
       }
     }
     return null;

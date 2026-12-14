@@ -282,9 +282,13 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
               if (!hit) unresolved.add(p);
               return hit;
             });
-            if (unresolved.size && jvmIndex) {
-              await jvmIndex.prepare([...unresolved]);
-              cov = e.lib.parseJacocoXml(xml, resolve);
+            if (jvmIndex) {
+              // Paths no root explains, and suffix guesses whose declared package has not been checked yet.
+              const check = [...new Set([...unresolved, ...jvmIndex.needed()])];
+              if (check.length) {
+                await jvmIndex.prepare(check);
+                cov = e.lib.parseJacocoXml(xml, resolve);
+              }
             }
             return { status: 'OK', cov };
           },
@@ -560,6 +564,16 @@ export interface JvmPackageIndex {
   prepare(reportPaths: string[]): Promise<void>;
   /** The repo file for a report path that `prepare` has seen, or null. */
   lookup(reportPath: string): string | null;
+  /**
+   * What the declared packages say about a report path: `{ file }` (null when no candidate or more than one
+   * matches) once at least one same-named candidate's package was readable; undefined when not prepared yet or
+   * when no candidate could be read, in which case the caller keeps its own guess.
+   */
+  decision(reportPath: string): { file: string | null } | undefined;
+  /** Remember a path whose guess should be checked by the next `prepare`. */
+  need(reportPath: string): void;
+  /** Paths noted by `need` that `prepare` has not seen yet. */
+  needed(): string[];
 }
 
 const underRoot = (file: string, root: string): boolean => {
@@ -590,11 +604,13 @@ export function createJvmPackageIndex(
     else byName.set(name, [f]);
   }
   const packages = new Map<string, string | null>();
-  const resolved = new Map<string, string | null>();
+  const decisions = new Map<string, { file: string | null }>();
+  const prepared = new Set<string>();
+  const wantedLater = new Set<string>();
   const norm = (p: string) => p.replace(/\\/g, '/').replace(/^\/+/, '');
   return {
     async prepare(reportPaths) {
-      const wanted = [...new Set(reportPaths.map(norm))].filter((p) => /\.(kt|java)$/.test(p) && !resolved.has(p));
+      const wanted = [...new Set(reportPaths.map(norm))].filter((p) => /\.(kt|java)$/.test(p) && !prepared.has(p));
       const need = new Set<string>();
       for (const p of wanted) for (const f of byName.get(p.slice(p.lastIndexOf('/') + 1)) ?? []) if (!packages.has(f)) need.add(f);
       if (need.size) {
@@ -602,11 +618,20 @@ export function createJvmPackageIndex(
         for (const f of need) packages.set(f, readPackage(got.get(f)));
       }
       for (const p of wanted) {
+        prepared.add(p);
+        wantedLater.delete(p);
         const cands = byName.get(p.slice(p.lastIndexOf('/') + 1)) ?? [];
-        resolved.set(p, resolveByPackage(p, cands, (f) => packages.get(f) ?? null));
+        if (!cands.some((f) => packages.get(f) != null)) continue; // nothing readable: no opinion
+        decisions.set(p, { file: resolveByPackage(p, cands, (f) => packages.get(f) ?? null) });
       }
     },
-    lookup: (p) => resolved.get(norm(p)) ?? null,
+    lookup: (p) => decisions.get(norm(p))?.file ?? null,
+    decision: (p) => decisions.get(norm(p)),
+    need(p) {
+      const n = norm(p);
+      if (/\.(kt|java)$/.test(n) && !prepared.has(n)) wantedLater.add(n);
+    },
+    needed: () => [...wantedLater],
   };
 }
 
@@ -617,7 +642,7 @@ export function makeReportPathResolver(
   roots: string[],
   repoFiles: Set<string>,
   pathMap?: Record<string, string>,
-  packageIndex?: Pick<JvmPackageIndex, 'lookup'>,
+  packageIndex?: Pick<JvmPackageIndex, 'lookup'> & Partial<Pick<JvmPackageIndex, 'decision' | 'need'>>,
 ): (p: string, sources?: string[]) => string | null {
   return (p, sources) => {
     const candidatesToTry = [p, ...(sources ?? []).map((s) => `${s.replace(/\/+$/, '')}/${p.replace(/^\/+/, '')}`)];
@@ -632,19 +657,29 @@ export function makeReportPathResolver(
     }
     // Absolute build paths from another machine: the longest suffix that is a file under a root. A bare file
     // name is too weak to attribute (a generated class would match a same-named repo file), so it is never tried.
+    // A suffix match is a guess. For Kotlin and Java the declared package can contradict it (`orders/Mappers.kt` for
+    // `com/acme/legacy/orders/Mappers.kt`), so once the package index has read the candidates it decides.
+    const jvm = !!packageIndex && /\.(kt|java)$/.test(rel);
+    const guess = (hit: string): string | null => {
+      if (!jvm) return hit;
+      const d = packageIndex!.decision?.(rel);
+      if (d) return d.file;
+      packageIndex!.need?.(rel);
+      return hit;
+    };
     const parts = rel.split('/');
     for (let i = 0; i < parts.length - 1; i++) {
       const suffix = parts.slice(i).join('/');
       for (const r of roots) {
         const cand = [r.replace(/\/+$/, ''), suffix].filter(Boolean).join('/');
-        if (repoFiles.has(cand)) return cand;
+        if (repoFiles.has(cand)) return guess(cand);
         // A root that is itself the `src` directory (sourceRoots: ["api/src"]) while the report path is `/app/src/main.rs`:
         // the suffix starts with the root's own last segment, so look beside it, not under it.
         const trimmed = r.replace(/\/+$/, '');
         const last = trimmed.slice(trimmed.lastIndexOf('/') + 1);
         if (last && parts[i] === last && i < parts.length - 1) {
           const beside = [trimmed.slice(0, Math.max(0, trimmed.length - last.length)).replace(/\/+$/, ''), suffix].filter(Boolean).join('/');
-          if (repoFiles.has(beside)) return beside;
+          if (repoFiles.has(beside)) return guess(beside);
         }
       }
     }

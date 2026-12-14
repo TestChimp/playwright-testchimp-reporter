@@ -700,6 +700,85 @@ describe('jacoco-tcp classesDirs and Kotlin report paths', () => {
     assert.strictEqual(index.lookup('com/acme/Foo.java'), 'svc/src/main/java/x/Foo.java');
   });
 
+  describe('a suffix match is checked against the declared package', () => {
+    const files3 = new Set(['src/main/kotlin/orders/Mappers.kt', 'src/main/kotlin/old/Mappers.kt']);
+    const content3 = {
+      'src/main/kotlin/orders/Mappers.kt': 'package com.acme.orders\nfun a() {}',
+      'src/main/kotlin/old/Mappers.kt': 'package com.acme.legacy.orders\nfun b() {}',
+    };
+    const mk = (files, content, reads = []) => {
+      const index = createJvmPackageIndex(jvm, ['src/main/kotlin'], files, async (paths) => {
+        reads.push(...paths);
+        return new Map(paths.filter((p) => content[p] !== undefined).map((p) => [p, content[p]]));
+      });
+      return { index, r: makeReportPathResolver(lib, '/repo', ['src/main/kotlin'], files, undefined, index) };
+    };
+
+    it('a shortened folder never credits the other file, in both directions', { skip }, async () => {
+      const { index, r } = mk(files3, content3);
+      const a = 'com/acme/orders/Mappers.kt';
+      const b = 'com/acme/legacy/orders/Mappers.kt';
+      r(a); r(b); // first pass: the suffix guess is tentative and the index is told to check it
+      await index.prepare(index.needed());
+      assert.strictEqual(r(a), 'src/main/kotlin/orders/Mappers.kt');
+      assert.strictEqual(r(b), 'src/main/kotlin/old/Mappers.kt');
+    });
+
+    it('identical packages in two files are ambiguous: null, not a guess', { skip }, async () => {
+      const both = { 'src/main/kotlin/orders/Mappers.kt': 'package com.acme.orders', 'src/main/kotlin/old/Mappers.kt': 'package com.acme.orders' };
+      const { index, r } = mk(files3, both);
+      r('com/acme/orders/Mappers.kt');
+      await index.prepare(index.needed());
+      assert.strictEqual(r('com/acme/orders/Mappers.kt'), null);
+    });
+
+    it('a suffix hit whose package disagrees and has no other candidate is unresolved', { skip }, async () => {
+      const one = new Set(['src/main/kotlin/orders/Mappers.kt']);
+      const { index, r } = mk(one, { 'src/main/kotlin/orders/Mappers.kt': 'package com.acme.orders' });
+      r('com/acme/legacy/orders/Mappers.kt');
+      await index.prepare(index.needed());
+      assert.strictEqual(r('com/acme/legacy/orders/Mappers.kt'), null);
+    });
+
+    it('an unreadable candidate keeps the suffix hit (file missing at the build commit)', { skip }, async () => {
+      const { index, r } = mk(files3, {});
+      r('com/acme/legacy/orders/Mappers.kt');
+      await index.prepare(index.needed());
+      assert.strictEqual(r('com/acme/legacy/orders/Mappers.kt'), 'src/main/kotlin/orders/Mappers.kt');
+    });
+
+    it('a Java file in the standard layout resolves by the root join with no git read', { skip }, async () => {
+      const jf = new Set(['src/main/kotlin/com/acme/Foo.java']);
+      const reads = [];
+      const { index, r } = mk(jf, {}, reads);
+      assert.strictEqual(r('com/acme/Foo.java'), 'src/main/kotlin/com/acme/Foo.java');
+      assert.deepStrictEqual(index.needed(), []);
+      await index.prepare(index.needed());
+      assert.deepStrictEqual(reads, []);
+    });
+
+    it('through the collector: both files keep their own lines and a standard Java file is not read from git', { skip }, async () => {
+      const tmp = mkRepo(['build/classes/kotlin/main']);
+      const rf = new Set([...files3, 'src/main/kotlin/com/acme/Std.java']);
+      const reads = [];
+      const git = { readFilesAtBuildSha: async (paths) => { reads.push(...paths); return new Map(paths.filter((p) => content3[p]).map((p) => [p, content3[p]])); } };
+      let got;
+      const l = {
+        ...lib, ...jvm, normalizeSourcePath: () => null, verifiedJar: (j) => j,
+        ensureJacocoCli: async () => '/fake/jacococli.jar', jacocoDump: async () => {}, jacocoReportXml: async () => '<report/>',
+        parseJacocoXml: (_x, resolve) => {
+          got = ['com/acme/orders/Mappers.kt', 'com/acme/legacy/orders/Mappers.kt', 'com/acme/Std.java'].map((p) => resolve(p));
+          return new Map(got.filter(Boolean).map((v) => [v, {}]));
+        },
+      };
+      const out = createServerCollectors(comp({ classesDirs: ['build/classes/kotlin/main'] }), { lib: l, repoRoot: tmp, repoFiles: rf, batchId: 'b-kt-6', env: {}, cwd: tmp, git });
+      await out[0].start();
+      await out[0].collect();
+      assert.deepStrictEqual(got, ['src/main/kotlin/orders/Mappers.kt', 'src/main/kotlin/old/Mappers.kt', 'src/main/kotlin/com/acme/Std.java']);
+      assert.ok(!reads.includes('src/main/kotlin/com/acme/Std.java'));
+    });
+  });
+
   it('Go and Rust path resolution is unchanged by the package index', () => {
     const goFiles = new Set(['svc/main.go', 'svc/internal/a.go']);
     const r = makeReportPathResolver(lib, '/repo', ['svc'], goFiles, undefined, { lookup: () => { throw new Error('must not be asked for .go'); } });

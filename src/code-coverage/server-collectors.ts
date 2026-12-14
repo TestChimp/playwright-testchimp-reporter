@@ -30,6 +30,14 @@ export interface ServerLib {
   normalizeSourcePath(raw: string, opts?: { repoRoot?: string; pathMap?: Record<string, string> }): string | null;
   applyPathMap?(raw: string, pathMap?: Record<string, string>): string | null;
   mergePathMaps?(a?: Record<string, string>, b?: Record<string, string>): Record<string, string> | undefined;
+  /** Go (`go-cover`); present from @testchimp/code-coverage 0.2.0. */
+  helperReset?(endpoint: string): Promise<void>;
+  helperSnapshot?(endpoint: string, destDir: string, allowedName: RegExp): Promise<string[]>;
+  GO_SNAPSHOT_NAMES?: RegExp;
+  goCovdataTextfmt?(inputDir: string, outFile: string): Promise<string>;
+  readGoModules?(files: Iterable<string>, read: (path: string) => string | null): Array<{ dir: string; module: string }>;
+  makeGoImportPathResolver?(mods: Array<{ dir: string; module: string }>, repoFiles: Set<string>): (importPathFile: string) => string | null;
+  parseGoCoverProfile?(text: string, resolve: (p: string) => string | null): Map<string, any>;
 }
 
 /** `liveBlobs`: git blob hash of the script text actually running, for files that run unbundled (no source map). */
@@ -120,6 +128,14 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
     let p = memo.get(key);
     if (!p) memo.set(key, (p = fn()));
     return p as Promise<T>;
+  };
+  // The helper's snapshot is not atomic with respect to a concurrent reset, so every call to one helper
+  // endpoint runs after the previous one has settled.
+  const locks = new Map<string, Promise<unknown>>();
+  const serialised = <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const run = (locks.get(key) ?? Promise.resolve()).then(fn, fn);
+    locks.set(key, run.catch(() => undefined));
+    return run;
   };
   for (const comp of components) {
     const roots: string[] = comp.sourceRoots ?? [];
@@ -275,6 +291,69 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
                 return f;
               });
               return { status: 'OK', cov: e.lib.parseCoberturaXml(e.lib.readCobertura(file as string), resolve) };
+            },
+          });
+        }
+      } else if (c.type === 'go-cover') {
+        const mode: 'live' | 'deferred' = c.mode === 'deferred' ? 'deferred' : 'live';
+        if (mode === 'deferred') {
+          if (!c.coverDir) throw new Error(`component ${comp.name}: go-cover mode "deferred" needs "coverDir"`);
+          out.push({
+            ...base, key: `${comp.name}|go-cover|${n}`, type: 'go-cover', endpoint: '', resetCapable: false,
+            async start() {
+              // A fresh server per batch: stale covmeta/covcounters files would be counted into this batch. Only Go
+              // coverage data files under .testchimp/ are ever removed.
+              const d = path.resolve(e.repoRoot, c.coverDir);
+              if (!d.startsWith(path.resolve(e.repoRoot, '.testchimp') + path.sep)) {
+                console.log(`[TestChimp] code coverage: ${comp.name} coverDir ${c.coverDir} is outside .testchimp/, so stale Go coverage files are not cleared automatically.`);
+                return;
+              }
+              if (fs.existsSync(d)) {
+                for (const f of fs.readdirSync(d)) {
+                  if (/^cov(meta|counters)\.[A-Za-z0-9._-]+$/.test(f)) fs.rmSync(path.join(d, f), { force: true });
+                }
+              }
+            },
+            async collect() {
+              // The Go server writes its counters when it exits; `testchimp coverage collect --batch <id>` reads them after that.
+              return { status: 'PENDING' };
+            },
+          });
+        } else {
+          const lib = e.lib;
+          if (!c.endpoint) throw new Error(`component ${comp.name}: go-cover mode "live" needs "endpoint"`);
+          if (!lib.helperReset || !lib.helperSnapshot || !lib.GO_SNAPSHOT_NAMES || !lib.goCovdataTextfmt || !lib.readGoModules || !lib.makeGoImportPathResolver || !lib.parseGoCoverProfile) {
+            throw new Error(`component ${comp.name}: @testchimp/code-coverage is too old for go-cover; upgrade to >= 0.2.0`);
+          }
+          const { helperReset, helperSnapshot, GO_SNAPSHOT_NAMES, goCovdataTextfmt, readGoModules, makeGoImportPathResolver, parseGoCoverProfile } = lib;
+          const group = `go|${normalizeEndpoint(c.endpoint)}`;
+          out.push({
+            ...base, key: `${comp.name}|go-cover|${n}`, type: 'go-cover', endpoint: reportedEndpoint([c.endpoint]), resetCapable: !e.shared,
+            async start() {
+              // A reset the helper refuses (409: the binary was not built with -cover -covermode=atomic) rejects here;
+              // the session then reports this collector as CODE_COLLECTOR_NOT_COLLECTED instead of failing the run.
+              // Resetting also zeroes init() and server startup code, so in live mode those never count as covered
+              // for the batch. That is expected: it is not worked around.
+              await once(`${group}|start`, () => serialised(group, async () => {
+                if (!e.shared) await helperReset(c.endpoint);
+              }));
+            },
+            async collect() {
+              const snapDir = await once(`${group}|snap`, () => serialised(group, async () => {
+                const d = path.join(dir(group), 'snapshot');
+                fs.rmSync(d, { recursive: true, force: true });
+                await helperSnapshot(c.endpoint, d, GO_SNAPSHOT_NAMES);
+                return d;
+              }));
+              const text = await once(`${group}|textfmt`, () => goCovdataTextfmt(snapDir, path.join(dir(group), 'profile.txt')));
+              const mods = readGoModules(e.repoFiles, (p) => {
+                try {
+                  return fs.readFileSync(path.resolve(e.repoRoot, p), 'utf8');
+                } catch {
+                  return null;
+                }
+              });
+              return { status: 'OK', cov: parseGoCoverProfile(text, makeGoImportPathResolver(mods, e.repoFiles)) };
             },
           });
         }

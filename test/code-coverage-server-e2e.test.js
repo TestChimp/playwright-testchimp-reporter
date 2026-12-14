@@ -196,4 +196,43 @@ describe('server code coverage end to end', { skip: !lib && 'code-coverage lib n
     const close = calls.find((c) => c[0] === 'close')[1];
     assert.equal(close.collectors[0].status, 'CODE_COLLECTOR_OK');
   });
+
+  it('reports a go-cover collector as NOT_COLLECTED when the helper refuses the reset (409)', async (t) => {
+    if (!lib.helperReset) return t.skip('code-coverage lib has no go-cover support');
+    const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tc-go-409-')));
+    const git = (...a) => execFileSync('git', a, { cwd: repo, encoding: 'utf8' });
+    fs.mkdirSync(path.join(repo, 'svc'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.testchimp'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'go.mod'), 'module example.com/app\n\ngo 1.21\n');
+    fs.writeFileSync(path.join(repo, 'svc/main.go'), 'package svc\n\nfunc A() int {\n\treturn 1\n}\n');
+    const helper = require('http').createServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/testchimp/cover/reset') {
+        res.writeHead(409, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'counters cannot be reset: binary not built with -covermode=atomic' }));
+      } else { res.writeHead(404); res.end(); }
+    });
+    await new Promise((r) => helper.listen(0, '127.0.0.1', r));
+    t.after(() => helper.close());
+    fs.writeFileSync(path.join(repo, '.testchimp/coverage.json'), JSON.stringify({
+      schemaVersion: 1,
+      components: [{ name: 'api', sourceRoots: ['svc'], collectors: [{ type: 'go-cover', endpoint: `127.0.0.1:${helper.address().port}` }] }],
+    }));
+    git('init', '-q'); git('config', 'user.email', 't@t'); git('config', 'user.name', 't');
+    git('add', '-A'); git('commit', '-q', '-m', 'init');
+    const calls = [];
+    const api = {
+      codeCoverageBatchOpen: async (b) => { calls.push(['open', b]); return {}; },
+      codeCoverageBatchClose: async (b) => { calls.push(['close', b]); return {}; },
+      ingestCodeFunctionEvidence: async (b) => { calls.push(['evidence', b]); },
+      ingestCodeTestEvidence: async (b) => { calls.push(['tests', b]); },
+    };
+    const logs = [];
+    const session = await CodeCoverageSession.begin({ api, lib, batchId: 'go-409', cwd: repo, env: { TESTCHIMP_COVERAGE_DIR: path.join(repo, '.testchimp/coverage') }, log: (l) => logs.push(l) });
+    assert.ok(session, 'the run is not failed by the refused reset');
+    await session.finish();
+    assert.equal(calls.filter((c) => c[0] === 'evidence').length, 0);
+    const close = calls.find((c) => c[0] === 'close')[1];
+    assert.equal(close.collectors.find((c) => c.collectorType === 'go-cover').status, 'CODE_COLLECTOR_NOT_COLLECTED');
+    assert.ok(logs.some((l) => /409/.test(l)), 'the helper message is logged');
+  });
 });

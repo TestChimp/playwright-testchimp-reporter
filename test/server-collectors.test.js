@@ -176,3 +176,108 @@ describe('collector sharing and safety', () => {
     assert.deepStrictEqual(r2, { status: 'PENDING' });
   });
 });
+
+describe('go-cover collector', () => {
+  const fs = require('fs'); const os = require('os'); const path = require('path');
+  const goFiles = new Set(['go.mod', 'svc/main.go', 'svc/pkg/util.go']);
+  const GO_NAMES = /^cov(meta|counters)\.[A-Za-z0-9._-]+$/;
+  const mkLib = (calls, over = {}) => ({
+    ...lib,
+    GO_SNAPSHOT_NAMES: GO_NAMES,
+    helperReset: async (ep) => { calls.push(['reset', ep]); },
+    helperSnapshot: async (ep, dest, re) => { calls.push(['snapshot', ep, path.basename(dest), re === GO_NAMES]); return []; },
+    goCovdataTextfmt: async (inDir, outFile) => { calls.push(['textfmt', path.basename(inDir)]); return 'mode: atomic\nexample.com/app/svc/main.go:3.1,4.2 1 1\n'; },
+    readGoModules: (fl, read) => { calls.push(['mods', [...fl].includes('go.mod'), read('go.mod')]); return [{ dir: '', module: 'example.com/app' }]; },
+    makeGoImportPathResolver: (mods, rf) => (p) => (p.startsWith('example.com/app/') && rf.has(p.slice(16)) ? p.slice(16) : null),
+    parseGoCoverProfile: (text, resolve) => new Map([[resolve('example.com/app/svc/main.go'), { text }]]),
+    ...over,
+  });
+  const tmpRepo = () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-go-'));
+    fs.writeFileSync(path.join(tmp, 'go.mod'), 'module example.com/app\n');
+    return tmp;
+  };
+  const envFor = (l, tmp, extra = {}) => ({ lib: l, repoRoot: tmp, repoFiles: goFiles, batchId: 'g1', env: { TESTCHIMP_COVERAGE_DIR: tmp }, cwd: tmp, ...extra });
+  const comp = (c, name = 'api') => ({ name, sourceRoots: ['svc'], collectors: [{ type: 'go-cover', ...c }] });
+
+  it('go-cover live: reset at start, snapshot+parse at collect', async () => {
+    const calls = []; const tmp = tmpRepo();
+    const [col] = createServerCollectors([comp({ endpoint: 'localhost:7100' })], envFor(mkLib(calls), tmp));
+    assert.strictEqual(col.type, 'go-cover');
+    assert.strictEqual(col.endpoint, 'localhost:7100');
+    assert.strictEqual(col.resetCapable, true);
+    await col.start();
+    assert.deepStrictEqual(calls, [['reset', 'localhost:7100']]);
+    const r = await col.collect();
+    assert.strictEqual(r.status, 'OK');
+    assert.deepStrictEqual([...r.cov.keys()], ['svc/main.go']);
+    assert.deepStrictEqual(calls.slice(1).map((c) => c[0]), ['snapshot', 'textfmt', 'mods']);
+    assert.deepStrictEqual(calls[3], ['mods', true, 'module example.com/app\n']);
+    assert.strictEqual(calls[1][3], true, 'snapshot uses GO_SNAPSHOT_NAMES');
+    assert.strictEqual(calls[1][2], 'snapshot');
+    assert.strictEqual(calls[2][1], 'snapshot', 'covdata reads the snapshot dir');
+  });
+
+  it('go-cover live: shared environment skips reset and is not reset-capable', async () => {
+    const calls = []; const tmp = tmpRepo();
+    const [col] = createServerCollectors([comp({ endpoint: 'localhost:7100' })], envFor(mkLib(calls), tmp, { shared: true }));
+    assert.strictEqual(col.resetCapable, false);
+    await col.start();
+    assert.deepStrictEqual(calls, []);
+  });
+
+  it('go-cover live: two components on one endpoint reset and snapshot once', async () => {
+    const calls = []; const tmp = tmpRepo();
+    const out = createServerCollectors([comp({ endpoint: 'localhost:7100' }, 'a'), comp({ endpoint: '127.0.0.1:7100' }, 'b')], envFor(mkLib(calls), tmp));
+    for (const c of out) await c.start();
+    for (const c of out) await c.collect();
+    assert.strictEqual(calls.filter((c) => c[0] === 'reset').length, 1);
+    assert.strictEqual(calls.filter((c) => c[0] === 'snapshot').length, 1);
+  });
+
+  it('go-cover live: reset and snapshot calls for one endpoint never overlap', async () => {
+    const tmp = tmpRepo();
+    let active = 0, maxActive = 0;
+    const slow = (fn) => async (...a) => { active++; maxActive = Math.max(maxActive, active); await new Promise((r) => setTimeout(r, 20)); const v = await fn(...a); active--; return v; };
+    const l = mkLib([], { helperReset: slow(async () => {}), helperSnapshot: slow(async () => []) });
+    const [col] = createServerCollectors([comp({ endpoint: 'localhost:7100' })], envFor(l, tmp));
+    await Promise.all([col.start(), col.collect()]);
+    assert.strictEqual(maxActive, 1);
+  });
+
+  it('go-cover live: reset 409 marks the collector failed', async () => {
+    const tmp = tmpRepo();
+    class HelperError extends Error { constructor(m, s) { super(m); this.name = 'HelperError'; this.status = s; } }
+    const msg = 'cover helper reset at localhost:7100 failed (409): counters cannot be reset: covermode is not atomic';
+    const l = mkLib([], { helperReset: async () => { throw new HelperError(msg, 409); } });
+    const [col] = createServerCollectors([comp({ endpoint: 'localhost:7100' })], envFor(l, tmp));
+    await assert.rejects(() => col.start(), (e) => e.message === msg);
+  });
+
+  it('go-cover deferred: clears coverDir, returns PENDING', async () => {
+    const tmp = tmpRepo();
+    fs.mkdirSync(path.join(tmp, '.testchimp/gocov'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, '.testchimp/gocov/covmeta.abc'), 'x');
+    fs.writeFileSync(path.join(tmp, '.testchimp/gocov/covcounters.abc.1.2'), 'x');
+    fs.writeFileSync(path.join(tmp, '.testchimp/gocov/notes.txt'), 'keep');
+    fs.mkdirSync(path.join(tmp, 'outside'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'outside/covmeta.keep'), 'x');
+    const calls = [];
+    const out = createServerCollectors([comp({ mode: 'deferred', coverDir: '.testchimp/gocov' }, 'a'), comp({ mode: 'deferred', coverDir: 'outside' }, 'b')], envFor(mkLib(calls), tmp));
+    assert.strictEqual(out[0].endpoint, '');
+    assert.strictEqual(out[0].resetCapable, false);
+    await out[0].start(); await out[1].start();
+    assert.deepStrictEqual(fs.readdirSync(path.join(tmp, '.testchimp/gocov')), ['notes.txt'], 'only Go coverage data files are removed');
+    assert.ok(fs.existsSync(path.join(tmp, 'outside/covmeta.keep')), 'only .testchimp/ is cleared');
+    assert.deepStrictEqual(await out[0].collect(), { status: 'PENDING' });
+    assert.deepStrictEqual(calls, []);
+  });
+
+  it('go-cover: an old @testchimp/code-coverage fails with an upgrade message', () => {
+    const tmp = tmpRepo();
+    assert.throws(
+      () => createServerCollectors([comp({ endpoint: 'localhost:7100' }, 'api')], envFor(lib, tmp)),
+      /component api: @testchimp\/code-coverage is too old for go-cover; upgrade to >= 0\.2\.0/,
+    );
+  });
+});

@@ -401,7 +401,7 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
           const hasContainer = !!(c.container && c.containerBinaryPath);
           if (!c.binary && !hasContainer) throw new Error(`component ${comp.name}: rust-llvm-cov needs "binary", or "container" together with "containerBinaryPath"`);
           if (!lib.helperReset || !lib.helperSnapshot || !lib.RUST_SNAPSHOT_NAMES || !lib.findLlvmTools || !lib.rustProfrawToLcov || !lib.parseLcov || (hasContainer && !lib.dockerCopyOut)) {
-            throw new Error(`component ${comp.name}: @testchimp/code-coverage is too old for rust-llvm-cov; upgrade it to the latest release`);
+            throw new Error(`component ${comp.name}: @testchimp/code-coverage is too old for rust-llvm-cov; upgrade to >= 0.3.0`);
           }
           const { helperReset, helperSnapshot, RUST_SNAPSHOT_NAMES, findLlvmTools, rustProfrawToLcov, parseLcov } = lib;
           const endpointKey = normalizeEndpoint(c.endpoint);

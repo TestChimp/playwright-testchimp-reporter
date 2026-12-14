@@ -2,7 +2,7 @@
 
 ## 0.7.0
 
-- Rust backend code coverage: a `rust-llvm-cov` server collector for change coverage. It needs the `@testchimp/code-coverage` release that adds Rust support, and a server built with `-C instrument-coverage`.
+- Rust backend code coverage: a `rust-llvm-cov` server collector for change coverage. It needs `@testchimp/code-coverage` 0.3.0 or later, and a server built with `-C instrument-coverage`.
   - Live mode: the reporter resets the Rust cover helper's counters when the batch starts, reads a snapshot when it ends, and converts it to line coverage with `llvm-profdata` and `llvm-cov`. The binary comes from `binary` (resolved against the repo root) or is copied out of the container once per batch (`container` and `containerBinaryPath`).
   - Deferred mode: the reporter clears stale `*.profraw` files in `profileDir` (only under `.testchimp/`) at the start and the batch reads the profile after the server exits (`testchimp coverage collect`). The server must exit gracefully: a killed server writes nothing.
   - The llvm tools are looked up from the project directory, so a `rust-toolchain.toml` is honoured. They must come from the toolchain that built the binary.

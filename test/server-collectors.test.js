@@ -512,7 +512,7 @@ describe('rust-llvm-cov collector', () => {
     const tmp = tmpRepo();
     assert.throws(
       () => createServerCollectors([comp({ endpoint: 'localhost:7200' }, 'api')], envFor(lib, tmp)),
-      /component api: @testchimp\/code-coverage is too old for rust-llvm-cov; upgrade it/,
+      /component api: @testchimp\/code-coverage is too old for rust-llvm-cov; upgrade to >= 0\.3\.0/,
     );
   });
 

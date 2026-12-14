@@ -286,8 +286,13 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
               // Paths no root explains, and suffix guesses whose declared package has not been checked yet.
               const check = [...new Set([...unresolved, ...jvmIndex.needed()])];
               if (check.length) {
-                await jvmIndex.prepare(check);
-                cov = e.lib.parseJacocoXml(xml, resolve);
+                try {
+                  await jvmIndex.prepare(check);
+                  cov = e.lib.parseJacocoXml(xml, resolve);
+                } catch (err) {
+                  // A git failure must not lose the evidence already parsed: keep the tentative suffix matches.
+                  console.log(`[TestChimp] code coverage: ${comp.name}: could not read sources at the build commit (${(err as Error).message}); using path matches without the package check.`);
+                }
               }
             }
             return { status: 'OK', cov };
@@ -395,11 +400,19 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
               const snapDir = await once(`${group}|snap`, () => serialised(group, async () => {
                 const d = path.join(dir(group), 'snapshot');
                 fs.rmSync(d, { recursive: true, force: true });
-                await helperSnapshot(c.endpoint, d, GO_SNAPSHOT_NAMES);
+                const written: string[] = await helperSnapshot(c.endpoint, d, GO_SNAPSHOT_NAMES);
+                // covmeta alone converts to every block at 0: that is never evidence, so it is not collected.
+                if (!written.some((f) => path.basename(f).startsWith('covcounters.'))) {
+                  throw new Error(`the Go cover helper at ${c.endpoint} returned no covcounters files (covermode must be atomic, and the server instrumented with -cover)`);
+                }
                 return d;
               }));
               const text = await once(`${group}|textfmt`, () => goCovdataTextfmt(snapDir, path.join(dir(group), 'profile.txt')));
+              // go.mod as of the build commit, so module paths match the tree the evidence is attributed to.
+              const modPaths = [...e.repoFiles].filter((f) => f === 'go.mod' || f.endsWith('/go.mod'));
+              const atCommit = e.git ? await e.git.readFilesAtBuildSha(modPaths, c.buildSha) : undefined;
               const mods = readGoModules(e.repoFiles, (p) => {
+                if (atCommit) return atCommit.get(p) ?? null;
                 try {
                   return fs.readFileSync(path.resolve(e.repoRoot, p), 'utf8');
                 } catch {

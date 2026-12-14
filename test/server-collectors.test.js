@@ -185,7 +185,7 @@ describe('go-cover collector', () => {
     ...lib,
     GO_SNAPSHOT_NAMES: GO_NAMES,
     helperReset: async (ep) => { calls.push(['reset', ep]); },
-    helperSnapshot: async (ep, dest, re) => { calls.push(['snapshot', ep, path.basename(dest), re === GO_NAMES]); return []; },
+    helperSnapshot: async (ep, dest, re) => { calls.push(['snapshot', ep, path.basename(dest), re === GO_NAMES]); return [path.join(dest, 'covmeta.a'), path.join(dest, 'covcounters.a.1.2')]; },
     goCovdataTextfmt: async (inDir, outFile) => { calls.push(['textfmt', path.basename(inDir)]); return 'mode: atomic\nexample.com/app/svc/main.go:3.1,4.2 1 1\n'; },
     readGoModules: (fl, read) => { calls.push(['mods', [...fl].includes('go.mod'), read('go.mod')]); return [{ dir: '', module: 'example.com/app' }]; },
     makeGoImportPathResolver: (mods, rf) => (p) => (p.startsWith('example.com/app/') && rf.has(p.slice(16)) ? p.slice(16) : null),
@@ -239,10 +239,32 @@ describe('go-cover collector', () => {
     const tmp = tmpRepo();
     let active = 0, maxActive = 0;
     const slow = (fn) => async (...a) => { active++; maxActive = Math.max(maxActive, active); await new Promise((r) => setTimeout(r, 20)); const v = await fn(...a); active--; return v; };
-    const l = mkLib([], { helperReset: slow(async () => {}), helperSnapshot: slow(async () => []) });
+    const l = mkLib([], { helperReset: slow(async () => {}), helperSnapshot: slow(async () => ['/s/covcounters.a.1.2']) });
     const [col] = createServerCollectors([comp({ endpoint: 'localhost:7100' })], envFor(l, tmp));
     await Promise.all([col.start(), col.collect()]);
     assert.strictEqual(maxActive, 1);
+  });
+
+  it('go-cover live: go.mod is read at the build commit, not from the working tree', async () => {
+    const calls = []; const tmp = tmpRepo(); // working tree go.mod says module example.com/app
+    const asked = [];
+    const git = { readFilesAtBuildSha: async (paths, spec) => { asked.push([paths.slice().sort(), spec]); return new Map([['go.mod', 'module example.com/atcommit\n']]); } };
+    const files = new Set(['go.mod', 'svc/main.go', 'tools/go.mod']);
+    const [col] = createServerCollectors([{ name: 'api', sourceRoots: ['svc'], collectors: [{ type: 'go-cover', endpoint: 'localhost:7100', buildSha: 'abc123' }] }], envFor(mkLib(calls), tmp, { git, repoFiles: files }));
+    await col.start();
+    await col.collect();
+    assert.deepStrictEqual(asked, [[['go.mod', 'tools/go.mod'], 'abc123']]);
+    const mods = calls.find((c) => c[0] === 'mods');
+    assert.strictEqual(mods[2], 'module example.com/atcommit\n');
+  });
+
+  it('go-cover live: a snapshot with covmeta but no covcounters is not collected', async () => {
+    const calls = []; const tmp = tmpRepo();
+    const l = mkLib(calls, { helperSnapshot: async (ep, dest) => [path.join(dest, 'covmeta.a')] });
+    const [col] = createServerCollectors([comp({ endpoint: 'localhost:7100' })], envFor(l, tmp));
+    await col.start();
+    await assert.rejects(() => col.collect(), /no covcounters/);
+    assert.ok(!calls.some((c) => c[0] === 'textfmt'), 'covdata is not run on meta only');
   });
 
   it('go-cover live: reset 409 marks the collector failed', async () => {
@@ -776,6 +798,47 @@ describe('jacoco-tcp classesDirs and Kotlin report paths', () => {
       await out[0].collect();
       assert.deepStrictEqual(got, ['src/main/kotlin/orders/Mappers.kt', 'src/main/kotlin/old/Mappers.kt', 'src/main/kotlin/com/acme/Std.java']);
       assert.ok(!reads.includes('src/main/kotlin/com/acme/Std.java'));
+    });
+  });
+
+  describe('the package index git read can fail without losing the evidence', () => {
+    const files4 = new Set(['src/main/kotlin/orders/Mappers.kt']);
+    const run = async (git) => {
+      const tmp = mkRepo(['build/classes/kotlin/main']);
+      let got;
+      const l = {
+        ...lib, ...jvm, normalizeSourcePath: () => null, verifiedJar: (j) => j,
+        ensureJacocoCli: async () => '/fake/jacococli.jar', jacocoDump: async () => {}, jacocoReportXml: async () => '<report/>',
+        parseJacocoXml: (_x, resolve) => {
+          got = resolve('com/acme/orders/Mappers.kt');
+          return new Map(got ? [[got, {}]] : []);
+        },
+      };
+      const out = createServerCollectors(comp({ classesDirs: ['build/classes/kotlin/main'] }), { lib: l, repoRoot: tmp, repoFiles: files4, batchId: 'b-kt-git', env: {}, cwd: tmp, git });
+      await out[0].start();
+      const lines = [];
+      const orig = console.log;
+      console.log = (...a) => { lines.push(a.join(' ')); };
+      try {
+        const r = await out[0].collect();
+        return { r, got, lines };
+      } finally { console.log = orig; }
+    };
+
+    it('a throwing git read logs one line and keeps the tentative suffix hit', { skip }, async () => {
+      const { r, got, lines } = await run({ readFilesAtBuildSha: async () => { throw new Error('fatal: bad object'); } });
+      assert.strictEqual(r.status, 'OK');
+      assert.strictEqual(got, 'src/main/kotlin/orders/Mappers.kt');
+      assert.strictEqual(r.cov.size, 1);
+      const gitLines = lines.filter((l) => /fatal: bad object/.test(l));
+      assert.strictEqual(gitLines.length, 1, JSON.stringify(lines));
+    });
+
+    it('a git read that yields nothing keeps the tentative suffix hit', { skip }, async () => {
+      const { r, got } = await run({ readFilesAtBuildSha: async () => new Map() });
+      assert.strictEqual(r.status, 'OK');
+      assert.strictEqual(got, 'src/main/kotlin/orders/Mappers.kt');
+      assert.strictEqual(r.cov.size, 1);
     });
   });
 

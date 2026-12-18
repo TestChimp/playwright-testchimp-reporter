@@ -12,16 +12,20 @@
  *   API redirects are followed hop by hop so a redirect off the allowlist drops the headers. Browser redirects
  *   cannot be: Playwright applies header overrides to every hop of a browser redirect (see the README).
  * - A header the test sets itself (per call, or through `extraHTTPHeaders`) always wins.
- * - Only identities the run actually knows are sent. Without a manifest job id there is no execution id, and nothing
- *   is invented: a stable hash would not join to a TestChimp execution.
- * - The ids belong to the test, not to the attempt: retries send the same values.
+ * - Platform runs send the manifest job id and test id. Any other run (CI, local) sends only an execution id:
+ *   `stableJourneyExecutionId(testInfo.testId, batchInvocationId, retry)`. The reporter ingests the attempt under the
+ *   same id, and TestChimp resolves the test from it, so the runner never needs to know the TestChimp test id.
+ *   Without a batch invocation id (no TestChimp reporter in the run) nothing is sent.
+ * - Manifest ids belong to the test (retries send the same values); fallback ids belong to the attempt.
  * - Tagging never fails a test. Every hook falls back to the untouched request.
  */
 import {
   deriveTestsFolder,
   derivePathsFromTestInfo,
   loadJobManifestEntries,
+  readTestChimpBatchInvocationId,
   resolveManifestEntryFromRuntime,
+  stableJourneyExecutionId,
 } from '../utils';
 import type { JobManifestEntry } from '../types';
 
@@ -32,11 +36,14 @@ export const TEST_ID_HEADER = 'x-testchimp-test-id';
 const SAFE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
 export interface TraceTagIdentity {
-  /** TestChimp execution job id (manifest jobId). */
+  /** TestChimp execution job id: manifest jobId, else the per-attempt id the reporter ingests under. */
   executionId?: string;
-  /** TestChimp test id (manifest testId). */
+  /** TestChimp test id (manifest testId only). */
   testId?: string;
 }
+
+/** The fields of Playwright's TestInfo that tagging reads. */
+export type TraceTagTestInfo = Parameters<typeof derivePathsFromTestInfo>[0] & { testId?: string; retry?: number };
 
 /** Everything the fixtures need for one test, or undefined when there is nothing to do. */
 export interface TraceTagging {
@@ -44,6 +51,8 @@ export interface TraceTagging {
   origins: ReadonlySet<string>;
   /** The headers to send, already resolved for this test. */
   headers: Readonly<Record<string, string>>;
+  /** The identity behind the headers, also exposed to page scripts as `window.__TC_TRACE_IDENTITY`. */
+  identity?: TraceTagIdentity;
   /** The test's `baseURL` fixture, used to resolve relative URLs for the request fixture. */
   baseURL?: string;
   /** The test's `extraHTTPHeaders` fixture. The request fixture sends them on every call, so a tag set there wins. */
@@ -180,7 +189,7 @@ export function tagsForUrl(
  * `extraHTTPHeaders` fixture values, so `test.use` overrides apply.
  */
 export function prepareTraceTagging(
-  testInfo: Parameters<typeof derivePathsFromTestInfo>[0],
+  testInfo: TraceTagTestInfo,
   projectRootDir: string,
   env: NodeJS.ProcessEnv = process.env,
   fixtures: TraceTagFixtureOptions = {}
@@ -204,21 +213,21 @@ export function prepareTraceTagging(
     return undefined;
   }
 
-  const identity = resolveTraceTagIdentity(testInfo, projectRootDir);
+  const identity = resolveTraceTagIdentity(testInfo, projectRootDir, env);
   const headers = traceTagHeaders(identity);
   if (Object.keys(headers).length === 0) {
     if (!warnedNoIdentity) {
       warnedNoIdentity = true;
       // eslint-disable-next-line no-console
       console.warn(
-        '[TestChimp] Trace tagging is on but this test has no manifest entry (jobId or testId); no headers are sent. ' +
-          'Platform runs write the manifest; local runs have no TestChimp execution to attribute traffic to.'
+        '[TestChimp] Trace tagging is on but there is no TestChimp batch invocation id; no headers are sent. ' +
+          'Add the TestChimp reporter to the run (or set TESTCHIMP_BATCH_INVOCATION_ID).'
       );
     }
     return undefined;
   }
 
-  const tagging: TraceTagging = { origins, headers };
+  const tagging: TraceTagging = { origins, headers, identity };
   if (typeof fixtures.baseURL === 'string' && fixtures.baseURL) tagging.baseURL = fixtures.baseURL;
   const extra = stringHeaders(fixtures.extraHTTPHeaders);
   if (extra) tagging.extraHTTPHeaders = extra;
@@ -234,22 +243,42 @@ function stringHeaders(value: unknown): Record<string, string> | undefined {
   return Object.keys(headers).length > 0 ? headers : undefined;
 }
 
-/** Manifest lookup for one running test (same resolution the ExploreChimp fixture uses). */
+/**
+ * The identity for one running test: the manifest entry on platform runs (same resolution the ExploreChimp fixture
+ * uses), else the per-attempt execution id the reporter ingests the attempt under.
+ */
 export function resolveTraceTagIdentity(
-  testInfo: Parameters<typeof derivePathsFromTestInfo>[0],
-  projectRootDir: string
+  testInfo: TraceTagTestInfo,
+  projectRootDir: string,
+  env: NodeJS.ProcessEnv = process.env
 ): TraceTagIdentity {
-  const testsFolder = deriveTestsFolder(projectRootDir);
   const manifest = loadJobManifestEntries(projectRootDir);
-  if (manifest.length === 0) return {};
-  const dp = derivePathsFromTestInfo(testInfo, testsFolder, projectRootDir);
-  const resolved = resolveManifestEntryFromRuntime(manifest, {
-    folderPath: dp.folderPath,
-    fileName: dp.fileName,
-    suitePath: dp.suitePath,
-    testName: dp.testName,
-  });
-  return identityFromManifestEntry(resolved?.entry);
+  if (manifest.length > 0) {
+    const testsFolder = deriveTestsFolder(projectRootDir);
+    const dp = derivePathsFromTestInfo(testInfo, testsFolder, projectRootDir);
+    const resolved = resolveManifestEntryFromRuntime(manifest, {
+      folderPath: dp.folderPath,
+      fileName: dp.fileName,
+      suitePath: dp.suitePath,
+      testName: dp.testName,
+    });
+    const fromManifest = identityFromManifestEntry(resolved?.entry);
+    if (fromManifest.executionId) return fromManifest;
+    if (fromManifest.testId) {
+      const attempt = attemptIdentity(testInfo, projectRootDir, env);
+      return attempt.executionId ? { ...attempt, testId: fromManifest.testId } : {};
+    }
+  }
+  return attemptIdentity(testInfo, projectRootDir, env);
+}
+
+function attemptIdentity(testInfo: TraceTagTestInfo, projectRootDir: string, env: NodeJS.ProcessEnv): TraceTagIdentity {
+  const pwTestId = (testInfo.testId ?? '').trim();
+  const batchInvocationId =
+    (env.TESTCHIMP_BATCH_INVOCATION_ID ?? '').trim() || readTestChimpBatchInvocationId(projectRootDir);
+  if (!pwTestId || !batchInvocationId) return {};
+  const executionId = safeTraceId(stableJourneyExecutionId(pwTestId, batchInvocationId, testInfo.retry ?? 0));
+  return executionId ? { executionId } : {};
 }
 
 function hasTags(tagging: TraceTagging | undefined): tagging is TraceTagging {
@@ -465,6 +494,33 @@ async function fetchFollowingRedirects(
 function isResponseLike(value: unknown): value is ResponseLike {
   const r = value as Partial<ResponseLike> | null;
   return !!r && typeof r.status === 'function' && typeof r.headers === 'function' && typeof r.url === 'function';
+}
+
+/** Minimal surface of a Playwright page that {@link exposeTraceIdentityToPage} needs. */
+export interface IdentityPage {
+  addInitScript(script: (identity: TraceTagIdentity) => void, arg: TraceTagIdentity): Promise<unknown>;
+  evaluate(script: (identity: TraceTagIdentity) => void, arg: TraceTagIdentity): Promise<unknown>;
+}
+
+/**
+ * Sets `window.__TC_TRACE_IDENTITY` in the page before any app script runs (and again on every navigation), so a
+ * browser OpenTelemetry span processor can stamp `testchimp.execution.id` on browser-rooted traces. The request
+ * header cannot reach those spans: it is added at the network layer, after the page created the span.
+ */
+export async function exposeTraceIdentityToPage(page: IdentityPage, tagging: TraceTagging): Promise<void> {
+  const identity = tagging.identity;
+  if (!identity?.executionId) return;
+  const value: TraceTagIdentity = { executionId: identity.executionId };
+  if (identity.testId) value.testId = identity.testId;
+  const set = (v: TraceTagIdentity) => {
+    (globalThis as unknown as { __TC_TRACE_IDENTITY?: TraceTagIdentity }).__TC_TRACE_IDENTITY = v;
+  };
+  await page.addInitScript(set, value);
+  try {
+    await page.evaluate(set, value);
+  } catch {
+    // The page may not have a document yet; the init script covers it.
+  }
 }
 
 /** Test-only: forget the one-time warnings. */

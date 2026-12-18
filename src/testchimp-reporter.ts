@@ -46,6 +46,7 @@ import {
   stableJourneyExecutionId,
 } from './utils';
 import { isExploreChimpEnabled } from './explorechimp/index';
+import { isTraceTaggingEnabled } from './trace-tagging/tags';
 import { consumeExploreChimpAnalyticsStepScreenState } from './explorechimp/analytics-step-screen-state-registry';
 import {
   API_COVERAGE_ATTACHMENT_NAME,
@@ -1460,11 +1461,27 @@ export class TestChimpReporter implements Reporter {
       annotations,
       executionSource: resolveExecutionSource(),
     };
-    const exploreChimpJobId = this.exploreChimpJourneyExecutionJobId(test, result, paths);
-    if (exploreChimpJobId) {
-      report.journeyExecutionId = exploreChimpJobId;
+    const clientJobId =
+      this.exploreChimpJourneyExecutionJobId(test, result, paths) ?? this.traceTaggedExecutionJobId(test, result);
+    if (clientJobId) {
+      report.journeyExecutionId = clientJobId;
     }
     return report;
+  }
+
+  /**
+   * With trace tagging on, the trace-tagging fixture sends this id as `x-testchimp-execution-id`. Ingesting the attempt
+   * under the same id lets TestChimp tie those traces to the test. Platform runs keep the manifest job id.
+   */
+  private traceTaggedExecutionJobId(test: TestCase, result: TestResult): string | undefined {
+    if (this.options.executionMode === 'platform' || !isTraceTaggingEnabled()) {
+      return undefined;
+    }
+    const batchInvocationId = this.batchInvocationId?.trim();
+    if (!batchInvocationId) {
+      return undefined;
+    }
+    return stableJourneyExecutionId(test.id, batchInvocationId, result.retry);
   }
 
   private mapStatus(playwrightStatus: string): SmartTestExecutionStatus {

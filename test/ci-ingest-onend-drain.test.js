@@ -223,6 +223,32 @@ describe('CI ingest drained by onEnd (Playwright fire-and-forget onTestEnd)', ()
     assert.equal(completedBatch.testRunId, 'run-from-env');
   });
 
+  it('ingests under the trace-tagging execution id only when trace tagging is on', () => {
+    const { TestChimpReporter } = require(reporterPath);
+    const { stableJourneyExecutionId } = require(path.join(__dirname, '..', 'dist', 'utils.js'));
+    const test = makeTestCase({ id: 'pw-trace-1' });
+    const saved = process.env.TESTCHIMP_ENABLE_TRACE_TAGGING;
+    try {
+      const reporter = new TestChimpReporter({ executionMode: 'ci', captureScreenshots: false, testsFolder: 'tests' });
+      reporter.onBegin({ rootDir: test._rootDir, projects: [] }, { tests: [test], suites: [] });
+      const result = { ...makeResult('passed'), retry: 1 };
+      reporter.onTestBegin(test, result);
+      const execution = reporter.testExecutions.get(`${test.id}_attempt_1`);
+
+      delete process.env.TESTCHIMP_ENABLE_TRACE_TAGGING;
+      assert.equal(reporter.buildReport(test, result, execution).journeyExecutionId, undefined);
+
+      process.env.TESTCHIMP_ENABLE_TRACE_TAGGING = '1';
+      assert.equal(
+        reporter.buildReport(test, result, execution).journeyExecutionId,
+        stableJourneyExecutionId('pw-trace-1', reporter.batchInvocationId, 1)
+      );
+    } finally {
+      if (saved === undefined) delete process.env.TESTCHIMP_ENABLE_TRACE_TAGGING;
+      else process.env.TESTCHIMP_ENABLE_TRACE_TAGGING = saved;
+    }
+  });
+
   it('serializes the Playwright step start time', () => {
     const { TestChimpReporter } = require(reporterPath);
     const test = makeTestCase({ id: 'step-start-time' });

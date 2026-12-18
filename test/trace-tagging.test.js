@@ -11,7 +11,13 @@ const path = require('node:path');
 
 const tags = () => require('../dist/trace-tagging/tags');
 
-const ENV_KEYS = ['TESTCHIMP_ENABLE_TRACE_TAGGING', 'TESTCHIMP_TRACE_TAG_ORIGINS', 'TESTCHIMP_JOB_MANIFEST_PATH', 'TESTCHIMP_TESTS_FOLDER'];
+const ENV_KEYS = [
+  'TESTCHIMP_ENABLE_TRACE_TAGGING',
+  'TESTCHIMP_TRACE_TAG_ORIGINS',
+  'TESTCHIMP_JOB_MANIFEST_PATH',
+  'TESTCHIMP_TESTS_FOLDER',
+  'TESTCHIMP_BATCH_INVOCATION_ID',
+];
 
 beforeEach(() => {
   for (const k of ENV_KEYS) delete process.env[k];
@@ -446,6 +452,75 @@ test('resolveTraceTagIdentity reads jobId and testId from the platform manifest'
       dir
     );
     assert.deepEqual(unknown, {});
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('without a manifest, a run with a batch id sends the per-attempt execution id the reporter ingests under', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-tagging-ci-'));
+  try {
+    const { stableJourneyExecutionId } = require('../dist/utils');
+    const env = {
+      TESTCHIMP_ENABLE_TRACE_TAGGING: '1',
+      TESTCHIMP_TRACE_TAG_ORIGINS: 'https://shop.example.com',
+      TESTCHIMP_BATCH_INVOCATION_ID: 'batch-1',
+    };
+    const info = (retry) => ({
+      file: path.join(dir, 'tests', 'cart.spec.ts'),
+      title: 'adds an item',
+      titlePath: ['', 'adds an item'],
+      project: { rootDir: dir },
+      testId: 'pw-abc',
+      retry,
+    });
+
+    const first = tags().prepareTraceTagging(info(0), dir, env);
+    assert.deepEqual(first.headers, { 'x-testchimp-execution-id': stableJourneyExecutionId('pw-abc', 'batch-1', 0) });
+    assert.deepEqual(first.identity, { executionId: stableJourneyExecutionId('pw-abc', 'batch-1', 0) });
+
+    const retry = tags().prepareTraceTagging(info(1), dir, env);
+    assert.notEqual(retry.headers['x-testchimp-execution-id'], first.headers['x-testchimp-execution-id']);
+
+    const noBatch = { ...env };
+    delete noBatch.TESTCHIMP_BATCH_INVOCATION_ID;
+    assert.equal(tags().prepareTraceTagging(info(0), dir, noBatch), undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('exposeTraceIdentityToPage sets window.__TC_TRACE_IDENTITY to the header execution id', async () => {
+  const calls = [];
+  const page = {
+    addInitScript: async (fn, arg) => calls.push(['init', arg, fn]),
+    evaluate: async (fn, arg) => calls.push(['eval', arg, fn]),
+  };
+  const tagging = { ...taggingFor(['https://shop.example.com'], { executionId: 'exec-9' }), identity: { executionId: 'exec-9' } };
+  await tags().exposeTraceIdentityToPage(page, tagging);
+  assert.deepEqual(calls.map(([kind, arg]) => [kind, arg]), [['init', { executionId: 'exec-9' }], ['eval', { executionId: 'exec-9' }]]);
+  calls[0][2]({ executionId: 'exec-9' });
+  assert.deepEqual(globalThis.__TC_TRACE_IDENTITY, { executionId: 'exec-9' });
+  delete globalThis.__TC_TRACE_IDENTITY;
+
+  const none = [];
+  await tags().exposeTraceIdentityToPage({ addInitScript: async () => none.push(1), evaluate: async () => none.push(1) }, taggingFor([]));
+  assert.equal(none.length, 0);
+});
+
+test('a manifest entry still wins over the per-attempt id', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-tagging-manifest-wins-'));
+  try {
+    const manifest = [{ fileId: 'f1', testId: 'smart-1', folderPath: '', fileName: 'a.spec.ts', suitePath: [], testName: 't', jobId: 'job-1' }];
+    fs.mkdirSync(path.join(dir, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'tests', '.testchimp-job-manifest.json'), JSON.stringify(manifest));
+    process.env.TESTCHIMP_TESTS_FOLDER = 'tests';
+    const identity = tags().resolveTraceTagIdentity(
+      { file: path.join(dir, 'tests', 'a.spec.ts'), title: 't', titlePath: ['', 't'], project: { rootDir: dir }, testId: 'pw-1', retry: 0 },
+      dir,
+      { TESTCHIMP_BATCH_INVOCATION_ID: 'batch-1' }
+    );
+    assert.deepEqual(identity, { executionId: 'job-1', testId: 'smart-1' });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

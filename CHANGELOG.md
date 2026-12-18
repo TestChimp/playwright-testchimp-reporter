@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0
+
+- Trace coverage test attribution works in any run with the TestChimp reporter, not only platform runs. With `TESTCHIMP_ENABLE_TRACE_TAGGING=1` and no job manifest, requests to the allowlisted origins carry `x-testchimp-execution-id` set to the attempt's id (Playwright test id, batch invocation id and retry), and the reporter ingests the attempt under the same id. TestChimp resolves the test from it, so the runner never needs a TestChimp test id.
+- Tagged pages also get `window.__TC_TRACE_IDENTITY = { executionId }` before any app script runs, so a browser OpenTelemetry span processor can tag browser-rooted traces.
+- With `reportOnlyFinalAttempt`, traffic from earlier attempts is not tied to a test.
+
 ## 0.8.0
 
 - Kotlin backend code coverage through the existing `jacoco-tcp` collector. It needs `@testchimp/code-coverage` 0.4.0 or later.

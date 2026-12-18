@@ -157,10 +157,12 @@ Variant values are stored as strings (`true`, `false`, the variation key, or com
 
 ### Test attribution headers (Trace coverage)
 
-**Off by default.** When you set **`TESTCHIMP_ENABLE_TRACE_TAGGING=1`**, requests the test makes to the origins you list in **`TESTCHIMP_TRACE_TAG_ORIGINS`** carry two headers that identify the running test:
+**Off by default.** When you set **`TESTCHIMP_ENABLE_TRACE_TAGGING=1`**, requests the test makes to the origins you list in **`TESTCHIMP_TRACE_TAG_ORIGINS`** carry headers that identify the running test:
 
-- `x-testchimp-execution-id`: the TestChimp execution job id for the test (from the platform job manifest).
-- `x-testchimp-test-id`: the TestChimp test id (from the same manifest entry).
+- `x-testchimp-execution-id`: the execution id of this test attempt. In any run with the TestChimp reporter (CI or local) it is a hash of the Playwright test id, the batch invocation id and the retry; the reporter ingests the attempt under the same id, and TestChimp resolves which test it was from the file path and test name. Platform runs use the job id from the job manifest.
+- `x-testchimp-test-id`: the TestChimp test id. Sent only on platform runs, from the manifest entry.
+
+The same execution id is set as `window.__TC_TRACE_IDENTITY = { executionId }` in every tagged page, before any app script runs. If the app's frontend is traced with OpenTelemetry, the browser span is the trace root and never sees the header; a small span processor copies the id onto it (see [Browser-traced apps](https://testchimp.io/docs/coverage/pathway-coverage/setup/#browser-traced-apps)).
 
 ```bash
 TESTCHIMP_ENABLE_TRACE_TAGGING=1
@@ -171,8 +173,8 @@ TESTCHIMP_TRACE_TAG_ORIGINS=https://shop.example.com,https://api.example.com
 - Applies to the `page` fixture (every page in the test's browser context, including popups and `context.newPage()`) and the `request` fixture (API requests). It does not apply to `page.request` or `context.request`, or to browser contexts the test creates itself with `browser.newContext()`.
 - Relative `request` URLs are resolved against the test's `baseURL`, so `test.use({ baseURL })` overrides apply.
 - A header the test sets itself wins: per call, or through `extraHTTPHeaders` (config, `test.use` or `page.setExtraHTTPHeaders`).
-- Only ids the run knows are sent. Local runs without a manifest entry send nothing.
-- The ids identify the test, not the attempt: a retried test sends the same values on every attempt.
+- Without a batch invocation id (no TestChimp reporter in the run) nothing is sent.
+- Each attempt gets its own execution id, so a retry is attributed to the attempt that made the request. Platform manifest ids are per test.
 - **Redirects, `request` fixture:** redirects are followed hop by hop (same limits and method rules as Playwright), and each hop gets the headers only if its own origin is allowlisted.
 - **Redirects, browser:** the headers stay on every hop of a browser redirect, including a hop to an origin that is not allowlisted. Playwright applies route header overrides to the whole redirect chain, and routes never see the later hops. Allowlist only origins whose redirects stay inside the allowlist; for example, leave out an origin that redirects to a third-party sign-in page.
 - **Request interception:** enabling tagging turns on Playwright request interception for the allowlisted origins (requests to other origins are not routed). As with any `page.route` / `context.route`, Playwright then disables the browser HTTP cache for the whole context.

@@ -42,6 +42,7 @@ import {
 import {
   attachTraceTagsToContext,
   detachTraceTagsFromContext,
+  exposeTraceIdentityToPage,
   prepareTraceTagging,
   wrapRequestContextForTraceTags,
   type TraceTagging,
@@ -221,6 +222,7 @@ function extendWebTraceTagging(test: any): any {
       let taggedContext: any;
       if (_testchimpTraceTagging) {
         try {
+          await exposeTraceIdentityToPage(page, _testchimpTraceTagging);
           const context = page.context();
           if (await attachTraceTagsToContext(context, _testchimpTraceTagging)) taggedContext = context;
         } catch (err) {

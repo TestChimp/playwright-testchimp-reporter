@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.10.0
+## 1.0.0
 
 - Code coverage turns on by itself when the repo has `.testchimp/coverage.json` and `TESTCHIMP_CODE_COVERAGE` is unset, and the reporter logs that it did. Set `TESTCHIMP_CODE_COVERAGE=0` to turn it off for a run. Orgs whose plan does not include change coverage (Growth and the free trial) get one log line from the server's refusal, and the test run is unaffected.
 

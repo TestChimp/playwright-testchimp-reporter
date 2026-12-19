@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.0
+
+- Code coverage turns on by itself when the repo has `.testchimp/coverage.json` and `TESTCHIMP_CODE_COVERAGE` is unset, and the reporter logs that it did. Set `TESTCHIMP_CODE_COVERAGE=0` to turn it off for a run. Orgs whose plan does not include change coverage (Growth and the free trial) get one log line from the server's refusal, and the test run is unaffected.
+
 ## 0.9.0
 
 - Trace coverage test attribution works in any run with the TestChimp reporter, not only platform runs. With `TESTCHIMP_ENABLE_TRACE_TAGGING=1` and no job manifest, requests to the allowlisted origins carry `x-testchimp-execution-id` set to the attempt's id (Playwright test id, batch invocation id and retry), and the reporter ingests the attempt under the same id. TestChimp resolves the test from it, so the runner never needs a TestChimp test id.

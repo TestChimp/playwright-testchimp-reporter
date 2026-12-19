@@ -11,7 +11,7 @@ import type {
 import fs from 'fs';
 import { CodeCoverageSession, loadCoverageLib } from './code-coverage/session';
 import { setActiveCodeCoverageSession } from './code-coverage/active';
-import { batchRawDir, isCodeCoverageEnabled } from './code-coverage/raw';
+import { batchRawDir, resolveCodeCoverageMode } from './code-coverage/raw';
 import sharp from 'sharp';
 
 import { TestChimpApiClient } from './api-client';
@@ -964,13 +964,19 @@ export class TestChimpReporter implements Reporter {
 
   /** Opens the code-coverage batch. Coverage is best-effort: any problem is logged and the run goes on. */
   private async startCodeCoverage(): Promise<void> {
-    if (!isCodeCoverageEnabled() || !this.apiClient || this.options.executionMode !== 'ci') return;
+    if (!this.apiClient || this.options.executionMode !== 'ci') return;
+    const mode = resolveCodeCoverageMode(process.env, this.config?.rootDir || process.cwd());
+    if (mode === 'off') return;
     // Set synchronously: Playwright forks workers without waiting for this async onBegin to finish.
+    if (mode === 'auto') {
+      process.env.TESTCHIMP_CODE_COVERAGE = '1';
+      console.log('[TestChimp] code coverage on: this repo has .testchimp/coverage.json. Set TESTCHIMP_CODE_COVERAGE=0 to turn it off.');
+    }
     process.env.TESTCHIMP_CODE_COVERAGE_ACTIVE = '1';
     try {
       const lib = await loadCoverageLib();
       if (!lib) {
-        console.warn('[TestChimp] TESTCHIMP_CODE_COVERAGE is set but @testchimp/code-coverage is not installed (npm i -D @testchimp/code-coverage).');
+        console.warn('[TestChimp] code coverage is on but @testchimp/code-coverage is not installed (npm i -D @testchimp/code-coverage).');
         delete process.env.TESTCHIMP_CODE_COVERAGE_ACTIVE;
         return;
       }

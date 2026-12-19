@@ -106,6 +106,7 @@ Set these so the reporter can talk to TestChimp (env vars override programmatic 
 | `TESTCHIMP_ENV` | No | Environment (e.g. `staging`, `prod`). |
 | `TESTCHIMP_EXECUTION_SOURCE` | No | Run source stamped on ingest: `CI`, `LOCAL_AGENT`, `CLOUD_AGENT`, or `MANUAL`. Skill/agent runs set `LOCAL_AGENT` / `CLOUD_AGENT`. True CI pipelines set `CI`. If unset: remote cloud-agent host (`COPILOT_USE_PLATFORM` / `COPILOT_WORKSPACE` / `CURSOR_AGENT_WORKER_ID`) → `CLOUD_AGENT`; local agent host (`CURSOR_AGENT`, Claude Code, …) → `LOCAL_AGENT`; else `CI=true`/`1` → `CI`; else `LOCAL_AGENT`. `CURSOR_AGENT` alone is the **local** Cursor IDE — not cloud. Not the same as `TESTCHIMP_EXECUTION_MODE` (ingest path). |
 | `TESTCHIMP_ENABLE_API_CAPTURE` | No | Set to `1`/`true`/`yes` to opt in to API operation capture + payload ingest (default **off**). |
+| `TESTCHIMP_CODE_COVERAGE` | No | Change coverage. Unset: **on** when the repo has `.testchimp/coverage.json` (the reporter logs that it turned it on), off otherwise. `1`/`true` forces it on; `0`/`false` turns it off for the run. Needs `@testchimp/code-coverage`, and the org needs the Growth plan or the free trial. |
 | `TESTCHIMP_API_COVERAGE_URL_REGEX` | No | Optional client-side URL allow-list regex (full URL). |
 | `TESTCHIMP_API_COVERAGE_BODY_TIMEOUT_MS` | No | Per-response body read timeout in ms (default **1500**). |
 | `TESTCHIMP_API_COVERAGE_DRAIN_TIMEOUT_MS` | No | Page teardown drain timeout in ms (default **5000**). |

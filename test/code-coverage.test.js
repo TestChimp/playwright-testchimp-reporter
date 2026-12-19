@@ -140,6 +140,32 @@ describe('raw files', () => {
     assert.equal(raw.coveragePollMs({}), 0);
     assert.equal(raw.coveragePollMs({ TESTCHIMP_COVERAGE_POLL_MS: '150' }), 150);
   });
+
+  it('turns code coverage on by itself when the repo has .testchimp/coverage.json, unless set to 0', () => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-mode-'));
+    fs.mkdirSync(path.join(repo, '.git'));
+    const testsDir = path.join(repo, 'ui', 'tests');
+    fs.mkdirSync(testsDir, { recursive: true });
+    assert.equal(raw.resolveCodeCoverageMode({}, testsDir), 'off');
+    assert.equal(raw.resolveCodeCoverageMode({ TESTCHIMP_CODE_COVERAGE: '1' }, testsDir), 'on');
+
+    fs.mkdirSync(path.join(repo, '.testchimp'));
+    fs.writeFileSync(path.join(repo, '.testchimp', 'coverage.json'), '{}');
+    assert.equal(raw.findCoverageConfig(testsDir), path.join(repo, '.testchimp', 'coverage.json'));
+    assert.equal(raw.resolveCodeCoverageMode({}, testsDir), 'auto');
+    assert.equal(raw.resolveCodeCoverageMode({ TESTCHIMP_CODE_COVERAGE: '0' }, testsDir), 'off');
+    assert.equal(raw.resolveCodeCoverageMode({ TESTCHIMP_CODE_COVERAGE: 'false' }, testsDir), 'off');
+    assert.equal(raw.resolveCodeCoverageMode({ TESTCHIMP_CODE_COVERAGE: 'true' }, testsDir), 'on');
+  });
+
+  it('does not look for coverage.json above the git root', () => {
+    const outer = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-mode-outer-'));
+    fs.mkdirSync(path.join(outer, '.testchimp'));
+    fs.writeFileSync(path.join(outer, '.testchimp', 'coverage.json'), '{}');
+    const repo = path.join(outer, 'repo');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    assert.equal(raw.resolveCodeCoverageMode({}, repo), 'off');
+  });
 });
 
 describe('chunking', () => {

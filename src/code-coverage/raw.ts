@@ -48,6 +48,32 @@ export function isCodeCoverageEnabled(env: NodeJS.ProcessEnv = process.env): boo
   return /^(1|true)$/i.test((env.TESTCHIMP_CODE_COVERAGE || '').trim());
 }
 
+export type CodeCoverageMode = 'on' | 'off' | 'auto';
+
+/** Nearest `.testchimp/coverage.json` at or above `startDir`, stopping at the git root. */
+export function findCoverageConfig(startDir: string): string | null {
+  let dir = path.resolve(startDir);
+  for (;;) {
+    const candidate = path.join(dir, '.testchimp', 'coverage.json');
+    if (fs.existsSync(candidate)) return candidate;
+    if (fs.existsSync(path.join(dir, '.git'))) return null;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+/**
+ * `on` / `off` when TESTCHIMP_CODE_COVERAGE is set (1, true / 0, false, no, off). Unset: `auto` when the repo
+ * has `.testchimp/coverage.json`, so a configured project measures coverage without anyone remembering the flag.
+ */
+export function resolveCodeCoverageMode(env: NodeJS.ProcessEnv, startDir: string): CodeCoverageMode {
+  const raw = (env.TESTCHIMP_CODE_COVERAGE || '').trim();
+  if (/^(1|true)$/i.test(raw)) return 'on';
+  if (raw) return 'off';
+  return findCoverageConfig(startDir) ? 'auto' : 'off';
+}
+
 /** Set by the reporter once the batch is open, so workers only record when something will upload it. */
 export function isCodeCoverageActive(env: NodeJS.ProcessEnv = process.env): boolean {
   return isCodeCoverageEnabled(env) && /^(1|true)$/i.test((env.TESTCHIMP_CODE_COVERAGE_ACTIVE || '').trim());

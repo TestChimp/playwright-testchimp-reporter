@@ -55,8 +55,24 @@ export interface ServerLib {
   resolveJvmSourceByPackage?(reportPath: string, candidates: string[], readPackage: (path: string) => string | null): string | null;
 }
 
-/** `liveBlobs`: git blob hash of the script text actually running, for files that run unbundled (no source map). */
-export type ServerResult = { status: 'OK'; cov: Map<string, any>; liveBlobs?: Map<string, string> } | { status: 'PENDING' };
+/**
+ * `liveBlobs`: git blob hash of the script text actually running, for files that run unbundled (no source map).
+ * `diag`: what the collector saw, to explain an empty result (node-inspector only).
+ */
+export type ServerResult =
+  | {
+      status: 'OK';
+      cov: Map<string, any>;
+      liveBlobs?: Map<string, string>;
+      diag?: { scripts: number; ran: number; sampleUrls: string[] };
+    }
+  | { status: 'PENDING' };
+
+/** How many inspector scripts had any function called while coverage was on, with a few of their URLs. */
+export function inspectorDiag(scripts: { url?: string; functions?: { ranges?: { count: number }[] }[] }[]): { scripts: number; ran: number; sampleUrls: string[] } {
+  const ran = scripts.filter((s) => (s.functions ?? []).some((f) => (f.ranges ?? []).some((r) => r.count > 0)));
+  return { scripts: scripts.length, ran: ran.length, sampleUrls: ran.slice(0, 3).map((s) => String(s.url ?? '')) };
+}
 
 export interface ServerCollector {
   key: string;
@@ -66,6 +82,7 @@ export interface ServerCollector {
   endpoint: string;
   resetCapable: boolean;
   buildSha?: { from: string; var?: string; url?: string; jsonPath?: string };
+  hasPathMap?: boolean;
   start(): Promise<void>;
   collect(): Promise<ServerResult>;
 }
@@ -164,8 +181,8 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
     let idx = 0;
     for (const c of comp.collectors ?? []) {
       const n = idx++;
-      const base = { component: comp.name, buildSha: c.buildSha };
       const pathMap = mergeMaps(e.lib, comp.pathMap, c.pathMap);
+      const base = { component: comp.name, buildSha: c.buildSha, hasPathMap: !!pathMap && Object.keys(pathMap).length > 0 };
       const jvmIndex = e.git && c.type === 'jacoco-tcp'
         ? createJvmPackageIndex(e.lib, roots, e.repoFiles, (paths) => e.git!.readFilesAtBuildSha(paths, c.buildSha))
         : undefined;
@@ -212,7 +229,7 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
               const p = normalize(s.url);
               if (p && e.repoFiles.has(p) && !/sourceMappingURL=/.test(s.source)) liveBlobs.set(p, gitBlobHash(s.source));
             }
-            return { status: 'OK', cov, liveBlobs };
+            return { status: 'OK', cov, liveBlobs, diag: inspectorDiag(scripts) };
           },
         });
       } else if (c.type === 'jacoco-tcp') {

@@ -70,8 +70,45 @@ export interface SessionContext {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   log?: (line: string) => void;
+  /** Called with the reason when coverage turns itself off, so the reporter can repeat it at the end of the run. */
+  onOff?: (reason: string) => void;
   /** Overridable for tests. */
   fetchText?: (url: string) => Promise<string | undefined>;
+}
+
+/** Status plus the server's own reason (Failure-Reason header or error body), not just the HTTP client's text. */
+export function describeApiError(e: unknown): string {
+  const err = e as any;
+  const res = err?.response;
+  if (!res) return (err as Error)?.message ?? String(e);
+  const headers = res.headers ?? {};
+  const header = typeof headers.get === 'function' ? headers.get('failure-reason') : headers['failure-reason'] ?? headers['Failure-Reason'];
+  const data = res.data;
+  const body =
+    typeof data === 'string'
+      ? data
+      : data?.responseHeader?.errorMessage || data?.errorMessage || data?.message || data?.error;
+  const reason = [header, body].find((s) => typeof s === 'string' && s.trim());
+  return reason ? `HTTP ${res.status}: ${String(reason).trim().slice(0, 300)}` : `HTTP ${res.status}`;
+}
+
+/** What a server collector saw, for explaining an empty result. */
+export interface ServerDiag {
+  scripts: number;
+  ran: number;
+  sampleUrls: string[];
+}
+
+export function emptyServerMessage(sv: { component: string; type: string }, diag: ServerDiag | undefined, pathMap: boolean): string {
+  const who = `${sv.component} (${sv.type})`;
+  if (diag && diag.ran === 0) {
+    return `code coverage: ${who} recorded no calls from server code while it was attached (${diag.scripts} script(s) loaded). Either the tests finished before it attached, or they did not reach this server: check the API URL the app calls.`;
+  }
+  if (diag) {
+    const hint = pathMap ? 'check sourceRoots and pathMap' : 'check sourceRoots; if the server runs in Docker, add pathMap';
+    return `code coverage: ${who} ran ${diag.ran} script(s), but none map to repo files under sourceRoots (${hint}). For example: ${diag.sampleUrls.join(', ')}.`;
+  }
+  return `code coverage: ${who} mapped no repo functions (check sourceRoots${sv.type === 'jacoco-tcp' ? ' and classesDir' : ''}).`;
 }
 
 export async function loadCoverageLib(): Promise<CoverageLib | null> {
@@ -221,6 +258,11 @@ export class CodeCoverageSession {
 
   private readonly testchimpIdByRunnerId = new Map<string, string>();
 
+  /** Server collectors that started (a test that began before they did is only partly measured). */
+  get startedServerCount(): number {
+    return this.servers.filter((sv) => !this.serverStartFailed.has(sv.key)).length;
+  }
+
   /** Records which TestChimp test a Playwright test is, so its coverage can be listed by name. */
   noteTest(runnerTestId: string, testchimpTestId: string | undefined): void {
     if (runnerTestId && testchimpTestId) this.testchimpIdByRunnerId.set(runnerTestId, testchimpTestId);
@@ -229,7 +271,10 @@ export class CodeCoverageSession {
   /** Returns null (after logging why) when coverage cannot run; the test run is unaffected. */
   static async begin(ctx: SessionContext): Promise<CodeCoverageSession | null> {
     const log = ctx.log ?? ((l) => console.log(l));
-    const warn = (m: string) => log(`[TestChimp] code coverage off: ${m}`);
+    const warn = (m: string) => {
+      log(`[TestChimp] code coverage off: ${m}`);
+      ctx.onOff?.(m);
+    };
     let repo: any;
     try {
       repo = await ctx.lib.GitRepo.open(ctx.cwd ?? process.cwd());
@@ -329,7 +374,7 @@ export class CodeCoverageSession {
       if ((e as any)?.response?.status === 403) {
         warn('change coverage is part of the Growth plan and the free trial, and this org does not have it. Compare plans in TestChimp, or ask us to enable it for your org.');
       } else {
-        warn(`could not open the batch (${(e as Error).message})`);
+        warn(`could not open the batch (${describeApiError(e)})`);
       }
       return null;
     }
@@ -554,9 +599,10 @@ export class CodeCoverageSession {
         const mine = units.filter((u) => u.componentName === sv.component);
         if (!mine.length) {
           results.set(sv.key, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: sha });
-          this.log(`code coverage: ${sv.component} (${sv.type}) mapped no repo functions (check sourceRoots${sv.type === 'jacoco-tcp' ? ' and classesDir' : ''}).`);
+          this.log(emptyServerMessage(sv, r.diag, !!sv.hasPathMap));
           continue;
         }
+        if (r.diag && r.diag.ran === 0) this.log(emptyServerMessage(sv, r.diag, !!sv.hasPathMap));
         out.push({ units: mine, sha });
         results.set(sv.key, { status: 'CODE_COLLECTOR_OK', buildSha: sha });
       } catch (e) {

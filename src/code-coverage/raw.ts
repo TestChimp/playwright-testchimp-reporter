@@ -119,6 +119,44 @@ function writeOnceAtomic(file: string, contents: string | Buffer): void {
   }
 }
 
+const READY_FILE = 'ready.json';
+
+/** Written by the reporter once coverage start-up has settled (batch open and server collectors attached, or off). */
+export function writeCoverageReady(batchDir: string, active: boolean): void {
+  try {
+    fs.mkdirSync(batchDir, { recursive: true });
+    const tmp = path.join(batchDir, `${READY_FILE}.${process.pid}.tmp`);
+    fs.writeFileSync(tmp, JSON.stringify({ active, at: Date.now() }));
+    fs.renameSync(tmp, path.join(batchDir, READY_FILE));
+  } catch {
+    /* workers fall back to their timeout */
+  }
+}
+
+/** Default wait: batch open (15 s) plus server collector start (20 s), with a margin. */
+export const DEFAULT_READY_TIMEOUT_MS = 45_000;
+
+export function coverageReadyTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = (env.TESTCHIMP_COVERAGE_READY_TIMEOUT_MS || '').trim();
+  const n = Number(raw);
+  return raw && Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_READY_TIMEOUT_MS;
+}
+
+/**
+ * Waits until the reporter has written the ready file. Playwright does not await the reporter's onBegin, so
+ * without this the first tests run before server collectors attach and their server-side calls are lost.
+ * Returns true when it appeared, false on timeout.
+ */
+export async function waitForCoverageReady(batchDir: string, timeoutMs: number, pollMs = 100): Promise<boolean> {
+  const file = path.join(batchDir, READY_FILE);
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (fs.existsSync(file)) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+}
+
 export function writeScriptOnce(batchDir: string, hash: string, source: string): void {
   writeOnceAtomic(path.join(batchDir, 'scripts', `${hash}.js`), source);
 }

@@ -10,7 +10,9 @@ import { PageCoverageRecorder, type CdpLike, type RecorderResult } from './recor
 import {
   batchRawDir,
   coveragePollMs,
+  coverageReadyTimeoutMs,
   isCodeCoverageActive,
+  waitForCoverageReady,
   cacheSourceMap,
   writeClientTest,
   writeInventoryOnce,
@@ -85,7 +87,22 @@ function mergeResults(into: RecorderResult, from: RecorderResult): void {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function extendWebCodeCoverage(test: any): any {
   if (!isCodeCoverageActive()) return test;
+  const readyTimeoutMs = coverageReadyTimeoutMs();
   return test.extend({
+    // Once per worker, before its first test: wait until the reporter has opened the batch and attached server
+    // collectors, because Playwright starts tests without awaiting the reporter's onBegin.
+    _testchimpCodeCoverageReady: [
+      // eslint-disable-next-line no-empty-pattern, @typescript-eslint/no-explicit-any
+      async ({}: any, use: any, workerInfo: any) => {
+        const batchId = readTestChimpBatchInvocationId(workerInfo?.config?.rootDir);
+        if (batchId && !(await waitForCoverageReady(batchRawDir(batchId), readyTimeoutMs))) {
+          // eslint-disable-next-line no-console
+          console.warn(`[TestChimp] code coverage was not ready after ${readyTimeoutMs} ms; tests start anyway and early server calls may not be measured.`);
+        }
+        await use(undefined);
+      },
+      { scope: 'worker', auto: true, timeout: readyTimeoutMs + 10_000 },
+    ],
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     page: async ({ page, browserName }: any, use: any, testInfo: any) => {
       const batchId = readTestChimpBatchInvocationId(testInfo?.config?.rootDir);

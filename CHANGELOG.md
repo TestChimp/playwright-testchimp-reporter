@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.1
+
+- Server coverage starts before the tests do. Playwright does not wait for the reporter's start-up, so the first tests used to run before the batch was open and the server collectors were attached, and their server-side calls were lost (on a suite of a second or two, all of them). Each worker now waits for start-up before its first test: up to 45 s, or `TESTCHIMP_COVERAGE_READY_TIMEOUT_MS`. If the wait runs out, the tests start anyway and the reporter says how many began early.
+- A run that ends while start-up is still running now closes its batch and reads its server collectors, in `onEnd` and in `coverage-teardown`.
+- When the server refuses to open the batch, the reporter prints the server's reason (for example `HTTP 400: ...`) instead of only the status, and repeats why coverage was not collected at the end of the run.
+- An empty node-inspector result says whether the inspector saw no calls (the tests did not reach the server, or finished before it attached) or saw calls in files outside `sourceRoots` (with example paths), instead of always blaming `sourceRoots`.
+- The environment is read from `TESTCHIMP_ENV`, then `TESTCHIMP_ENVIRONMENT`. It is optional for code coverage.
+
 ## 1.0.0
 
 - Code coverage turns on by itself when the repo has `.testchimp/coverage.json` and `TESTCHIMP_CODE_COVERAGE` is unset, and the reporter logs that it did. Set `TESTCHIMP_CODE_COVERAGE=0` to turn it off for a run. Orgs whose plan does not include change coverage (Growth and the free trial) get one log line from the server's refusal, and the test run is unaffected.

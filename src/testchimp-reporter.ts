@@ -10,8 +10,8 @@ import type {
 } from '@playwright/test/reporter';
 import fs from 'fs';
 import { CodeCoverageSession, loadCoverageLib } from './code-coverage/session';
-import { setActiveCodeCoverageSession } from './code-coverage/active';
-import { batchRawDir, resolveCodeCoverageMode } from './code-coverage/raw';
+import { setActiveCodeCoverageSession, setStartingCodeCoverage } from './code-coverage/active';
+import { batchRawDir, resolveCodeCoverageMode, writeCoverageReady } from './code-coverage/raw';
 import sharp from 'sharp';
 
 import { TestChimpApiClient } from './api-client';
@@ -162,6 +162,12 @@ export class TestChimpReporter implements Reporter {
   private isEnabled: boolean = false;
   /** Client code coverage (TESTCHIMP_CODE_COVERAGE=1); null when off or when it could not start. */
   private codeCoverage: CodeCoverageSession | null = null;
+  /** Coverage start-up; Playwright does not await onBegin, so onEnd waits for this before reading the session. */
+  private codeCoverageStarting: Promise<void> | null = null;
+  private codeCoverageReady = false;
+  private testsBegunBeforeCoverageReady = 0;
+  /** Why coverage was requested but is off, repeated at the end of the run. */
+  private codeCoverageOffReason: string | null = null;
   /**
    * Fire-and-forget HTTP tails keyed by scriptservice job id (manifest jobId for platform/step_end,
    * TESTCHIMP_REPAIR_JOB_ID for repair_step_end). Drains in onTestEnd only await that job's bucket so
@@ -245,7 +251,9 @@ export class TestChimpReporter implements Reporter {
 
     this.apiClient = new TestChimpApiClient(backendUrl, apiKey || 'local-repair', projectId || '', this.options.verbose);
     this.isEnabled = true;
-    await this.startCodeCoverage();
+    this.codeCoverageStarting = this.startCodeCoverage();
+    setStartingCodeCoverage(this.codeCoverageStarting);
+    await this.codeCoverageStarting;
 
     const envTcBackend = process.env.TESTCHIMP_BACKEND_URL;
     const envTcIngress = process.env.TESTCHIMP_INGRESS_URL;
@@ -418,6 +426,7 @@ export class TestChimpReporter implements Reporter {
 
   onTestBegin(test: TestCase, result: TestResult): void {
     console.log(`[TestChimp] onTestBegin called for test: ${test.title} (retry: ${result.retry})`);
+    if (this.codeCoverageStarting && !this.codeCoverageReady) this.testsBegunBeforeCoverageReady++;
     
     if (!this.isEnabled) {
       console.log(`[TestChimp] Reporter is not enabled, skipping test start tracking for: ${test.title}`);
@@ -866,6 +875,10 @@ export class TestChimpReporter implements Reporter {
         console.log(`[TestChimp] Waiting for ${pendingStart} pending operations to complete...`);
       }
       await this.drainAllPendingBuckets();
+      if (this.codeCoverageStarting) await this.codeCoverageStarting;
+      if (this.codeCoverageOffReason) {
+        console.warn(`[TestChimp] code coverage was requested but not collected for this run: ${this.codeCoverageOffReason}`);
+      }
       if (this.codeCoverage) {
         try {
           await this.codeCoverage.finish();
@@ -973,43 +986,61 @@ export class TestChimpReporter implements Reporter {
       console.log('[TestChimp] code coverage on: this repo has .testchimp/coverage.json. Set TESTCHIMP_CODE_COVERAGE=0 to turn it off.');
     }
     process.env.TESTCHIMP_CODE_COVERAGE_ACTIVE = '1';
+    // Workers inherit this, so the fixture and the reporter agree on where raw coverage lives (and on the ready file).
+    if (!process.env.TESTCHIMP_COVERAGE_DIR) {
+      process.env.TESTCHIMP_COVERAGE_DIR = path.join(this.config?.rootDir || process.cwd(), '.testchimp', 'coverage');
+    }
     try {
-      const lib = await loadCoverageLib();
-      if (!lib) {
-        console.warn('[TestChimp] code coverage is on but @testchimp/code-coverage is not installed (npm i -D @testchimp/code-coverage).');
-        delete process.env.TESTCHIMP_CODE_COVERAGE_ACTIVE;
-        return;
-      }
-      // Workers inherit this, so the fixture and the reporter agree on where raw coverage lives.
-      if (!process.env.TESTCHIMP_COVERAGE_DIR) {
-        process.env.TESTCHIMP_COVERAGE_DIR = path.join(this.config?.rootDir || process.cwd(), '.testchimp', 'coverage');
-      }
-      // Raw files from an earlier run with the same batch id would be mistaken for this run's.
+      // Raw files (and the ready file) from an earlier run with the same batch id would be mistaken for this run's.
       fs.rmSync(batchRawDir(this.batchInvocationId), { recursive: true, force: true });
-      let pluginVersion = '';
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
-        pluginVersion = require('../package.json').version || '';
-      } catch {
-        pluginVersion = '';
-      }
-      this.codeCoverage = await CodeCoverageSession.begin({
-        api: this.apiClient,
-        lib,
-        batchId: this.batchInvocationId,
-        environment: this.options.environment || undefined,
-        branch: getBranchName() || undefined,
-        pluginVersion,
-        cwd: this.config?.rootDir || process.cwd(),
-      });
-      // Workers record only when something will upload their files.
-      if (this.codeCoverage) setActiveCodeCoverageSession(this.codeCoverage);
-      else delete process.env.TESTCHIMP_CODE_COVERAGE_ACTIVE;
+      await this.openCodeCoverageSession(this.apiClient);
     } catch (e) {
+      this.codeCoverageOffReason = `could not start (${(e as Error).message})`;
       console.warn(`[TestChimp] code coverage could not start: ${(e as Error).message}`);
       this.codeCoverage = null;
       delete process.env.TESTCHIMP_CODE_COVERAGE_ACTIVE;
+    } finally {
+      this.codeCoverageReady = true;
+      // Workers wait for this file before their first test, whether coverage came on or not.
+      writeCoverageReady(batchRawDir(this.batchInvocationId), !!this.codeCoverage);
+      if (this.codeCoverage && this.codeCoverage.startedServerCount > 0 && this.testsBegunBeforeCoverageReady > 0) {
+        console.warn(
+          `[TestChimp] code coverage: ${this.testsBegunBeforeCoverageReady} test(s) started before the server collectors were ready; their server-side calls may not be measured.`
+        );
+      }
     }
+  }
+
+  private async openCodeCoverageSession(api: TestChimpApiClient): Promise<void> {
+    const lib = await loadCoverageLib();
+    if (!lib) {
+      this.codeCoverageOffReason = '@testchimp/code-coverage is not installed (npm i -D @testchimp/code-coverage).';
+      console.warn(`[TestChimp] code coverage is on but ${this.codeCoverageOffReason}`);
+      delete process.env.TESTCHIMP_CODE_COVERAGE_ACTIVE;
+      return;
+    }
+    let pluginVersion = '';
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      pluginVersion = require('../package.json').version || '';
+    } catch {
+      pluginVersion = '';
+    }
+    this.codeCoverage = await CodeCoverageSession.begin({
+      api,
+      lib,
+      batchId: this.batchInvocationId,
+      environment: this.options.environment || process.env.TESTCHIMP_ENVIRONMENT?.trim() || undefined,
+      branch: getBranchName() || undefined,
+      pluginVersion,
+      cwd: this.config?.rootDir || process.cwd(),
+      onOff: (reason) => {
+        this.codeCoverageOffReason = reason;
+      },
+    });
+    // Workers record only when something will upload their files.
+    if (this.codeCoverage) setActiveCodeCoverageSession(this.codeCoverage);
+    else delete process.env.TESTCHIMP_CODE_COVERAGE_ACTIVE;
   }
 
   // ============================================================================

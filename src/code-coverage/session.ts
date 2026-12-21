@@ -12,7 +12,9 @@ import {
   readCachedSourceMap,
   readClientTestFile,
   readClientTests,
+  rawBatchRemovable,
   readScript,
+  removeRawBatchDir,
   scriptsForTest,
   type RawClientTest,
 } from './raw';
@@ -482,6 +484,8 @@ export class CodeCoverageSession {
     // Server counters are read first: they keep accumulating whatever else hits the server while we convert and upload.
     const serverUnits = await this.collectServersNow();
     noteMem('after-servers');
+    let uploaded = false;
+    let closed = false;
     try {
       const clientFiles = listClientTestFiles(batchDir);
       // Peek meta build sha without loading every client JSON into memory.
@@ -512,6 +516,7 @@ export class CodeCoverageSession {
           for (const name of shas.keys()) results.set(`${name}|browser`, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: shas.get(name)! });
         }
       }
+      uploaded = true;
     } catch (e) {
       this.log(`code coverage: evidence upload failed (${(e as Error).message}); tests are unaffected.`);
       for (const [k, v] of results) if (v.status === 'CODE_COLLECTOR_OK') results.set(k, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: '' });
@@ -537,8 +542,12 @@ export class CodeCoverageSession {
         })),
         closedAtMillis: Date.now(),
       }));
+      closed = true;
     } catch (e) {
       this.log(`code coverage: could not close the batch (${(e as Error).message}).`);
+    }
+    if (closed && uploaded && rawBatchRemovable([...results.values()].map((r) => r.status), this.ctx.env ?? process.env)) {
+      removeRawBatchDir(batchDir);
     }
     void lib;
   }

@@ -95,6 +95,26 @@ export function batchRawDir(batchId: string, env: NodeJS.ProcessEnv = process.en
   return path.join(coverageDir(env, cwd), 'raw', safeName(batchId));
 }
 
+/**
+ * Whether a batch's raw folder can go once its evidence is uploaded and the batch closed. Kept when a collector
+ * still needs it (`testchimp coverage collect` for PENDING, a rerun for UNRESOLVED) or TESTCHIMP_COVERAGE_KEEP_RAW is set.
+ */
+export function rawBatchRemovable(statuses: string[], env: NodeJS.ProcessEnv = process.env): boolean {
+  if (/^(1|true)$/i.test((env.TESTCHIMP_COVERAGE_KEEP_RAW || '').trim())) return false;
+  return !statuses.some((s) => s === 'CODE_COLLECTOR_PENDING' || s === 'CODE_COLLECTOR_UNRESOLVED');
+}
+
+/** Deletes a batch's raw folder, then the `raw/` folder above it when it is left empty. */
+export function removeRawBatchDir(batchDir: string): void {
+  try {
+    fs.rmSync(batchDir, { recursive: true, force: true });
+    const rawDir = path.dirname(batchDir);
+    if (!fs.readdirSync(rawDir).length) fs.rmdirSync(rawDir);
+  } catch {
+    /* best effort */
+  }
+}
+
 export function safeName(s: string): string {
   return s.replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 120) || '_';
 }

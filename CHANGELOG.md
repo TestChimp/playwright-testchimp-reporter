@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2
+
+- Raw coverage files are deleted once the run's evidence is uploaded and its batch closed, so `.testchimp/coverage/raw/<batch>` no longer piles up under the tests folder (and cannot end up in a commit). They are kept when the upload or the close fails, when a build commit could not be resolved, and when a server collector is still waiting for `testchimp coverage collect`. Set `TESTCHIMP_COVERAGE_KEEP_RAW=1` to keep them anyway.
+
 ## 1.0.1
 
 - Server coverage starts before the tests do. Playwright does not wait for the reporter's start-up, so the first tests used to run before the batch was open and the server collectors were attached, and their server-side calls were lost (on a suite of a second or two, all of them). Each worker now waits for start-up before its first test: up to 45 s, or `TESTCHIMP_COVERAGE_READY_TIMEOUT_MS`. If the wait runs out, the tests start anyway and the reporter says how many began early.

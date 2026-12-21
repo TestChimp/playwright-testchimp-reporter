@@ -108,6 +108,7 @@ Set these so the reporter can talk to TestChimp (env vars override programmatic 
 | `TESTCHIMP_ENABLE_API_CAPTURE` | No | Set to `1`/`true`/`yes` to opt in to API operation capture + payload ingest (default **off**). |
 | `TESTCHIMP_CODE_COVERAGE` | No | Change coverage. Unset: **on** when the repo has `.testchimp/coverage.json` (the reporter logs that it turned it on), off otherwise. `1`/`true` forces it on; `0`/`false` turns it off for the run. Needs `@testchimp/code-coverage`, and the org needs the Growth plan or the free trial. |
 | `TESTCHIMP_COVERAGE_READY_TIMEOUT_MS` | No | How long each worker waits, before its first test, for the reporter to open the coverage batch and attach server collectors (default **45000**). Tests start anyway when it runs out. |
+| `TESTCHIMP_COVERAGE_KEEP_RAW` | No | `1`/`true` keeps the run's raw coverage files (`.testchimp/coverage/raw/<batch>` under the folder Playwright runs from) after a successful upload, for debugging. By default they are deleted once the evidence is uploaded and the batch closed; they are always kept when the upload fails or a collector still needs them. Gitignore `**/.testchimp/coverage/` either way. |
 | `TESTCHIMP_API_COVERAGE_URL_REGEX` | No | Optional client-side URL allow-list regex (full URL). |
 | `TESTCHIMP_API_COVERAGE_BODY_TIMEOUT_MS` | No | Per-response body read timeout in ms (default **1500**). |
 | `TESTCHIMP_API_COVERAGE_DRAIN_TIMEOUT_MS` | No | Page teardown drain timeout in ms (default **5000**). |

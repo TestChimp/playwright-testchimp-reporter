@@ -158,6 +158,29 @@ describe('raw files', () => {
     assert.equal(raw.resolveCodeCoverageMode({ TESTCHIMP_CODE_COVERAGE: 'true' }, testsDir), 'on');
   });
 
+  it('keeps raw files only while a collector still needs them or TESTCHIMP_COVERAGE_KEEP_RAW is set', () => {
+    assert.equal(raw.rawBatchRemovable(['CODE_COLLECTOR_OK', 'CODE_COLLECTOR_NOT_COLLECTED', 'CODE_COLLECTOR_INVALID_SHA'], {}), true);
+    assert.equal(raw.rawBatchRemovable([], {}), true);
+    assert.equal(raw.rawBatchRemovable(['CODE_COLLECTOR_OK', 'CODE_COLLECTOR_PENDING'], {}), false);
+    assert.equal(raw.rawBatchRemovable(['CODE_COLLECTOR_UNRESOLVED'], {}), false);
+    assert.equal(raw.rawBatchRemovable(['CODE_COLLECTOR_OK'], { TESTCHIMP_COVERAGE_KEEP_RAW: '1' }), false);
+  });
+
+  it('removes a batch folder and an emptied raw folder, but never the coverage folder', () => {
+    const coverage = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tc-rm-')), '.testchimp', 'coverage');
+    const b1 = raw.batchRawDir('b1', { TESTCHIMP_COVERAGE_DIR: coverage });
+    const b2 = raw.batchRawDir('b2', { TESTCHIMP_COVERAGE_DIR: coverage });
+    fs.mkdirSync(path.join(b1, 'client'), { recursive: true });
+    fs.writeFileSync(path.join(b1, 'client', 't.json'), '{}');
+    fs.mkdirSync(b2, { recursive: true });
+    raw.removeRawBatchDir(b1);
+    assert.equal(fs.existsSync(b1), false);
+    assert.equal(fs.existsSync(b2), true, 'another batch is untouched');
+    raw.removeRawBatchDir(b2);
+    assert.equal(fs.existsSync(path.join(coverage, 'raw')), false);
+    assert.equal(fs.existsSync(coverage), true);
+  });
+
   it('does not look for coverage.json above the git root', () => {
     const outer = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-mode-outer-'));
     fs.mkdirSync(path.join(outer, '.testchimp'));

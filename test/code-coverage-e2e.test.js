@@ -92,5 +92,35 @@ describe('client code coverage end to end', { skip: !lib && 'code-coverage lib o
     const close = calls.find((c) => c[0] === 'close')[1];
     assert.equal(close.collectors[0].status, 'CODE_COLLECTOR_OK');
     assert.deepEqual(calls.map((c) => c[0]), ['open', 'evidence', 'tests', 'close']);
+    assert.equal(fs.existsSync(batchDir), false, 'raw files are removed once uploaded and closed');
+  });
+
+  it('keeps the raw files when the evidence upload fails', async () => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-e2e-keep-'));
+    const git = (...a) => execFileSync('git', a, { cwd: repo, encoding: 'utf8' });
+    fs.mkdirSync(path.join(repo, 'web/src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.testchimp'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'web/src/a.ts'), 'export function a(): number {\n  return 1;\n}\n');
+    fs.writeFileSync(path.join(repo, '.testchimp/coverage.json'), JSON.stringify({
+      schemaVersion: 1,
+      components: [{ name: 'web', sourceRoots: ['web/src'], collectors: [{ type: 'browser', sourceMaps: { from: 'inline' } }] }],
+    }));
+    git('init', '-q'); git('config', 'user.email', 't@t'); git('config', 'user.name', 't');
+    git('add', '-A'); git('commit', '-q', '-m', 'init');
+
+    const batchId = 'e2e-keep';
+    const env = { TESTCHIMP_COVERAGE_DIR: path.join(repo, '.testchimp/coverage') };
+    const batchDir = raw.batchRawDir(batchId, env, repo);
+    const api = {
+      codeCoverageBatchOpen: async () => ({}),
+      codeCoverageBatchClose: async () => ({}),
+      ingestCodeFunctionEvidence: async () => { throw new Error('HTTP 500'); },
+      ingestCodeTestEvidence: async () => {},
+    };
+    const session = await CodeCoverageSession.begin({ api, lib, batchId, cwd: repo, env, log: () => {} });
+    raw.writeClientTest(batchDir, { ref: 't_attempt_0', testId: 't', retry: 0, title: 'x', seen: [], hits: [] });
+    session.ctx.lib = { ...lib, mergeEvidence: () => { throw new Error('boom'); } };
+    await session.finish();
+    assert.equal(fs.existsSync(batchDir), true);
   });
 });

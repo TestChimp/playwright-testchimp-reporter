@@ -904,6 +904,8 @@ export class TestChimpReporter implements Reporter {
         this.batchInvocationId?.trim()
       ) {
         const batchStatus = mapPlaywrightSuiteStatusToBatchStatus(result.status);
+        // Printed before the server call: linking a run to a release needs this id even when there is no view url.
+        console.log(`[TestChimp] Batch invocation id: ${this.batchInvocationId}`);
         try {
           const completeResponse = await this.apiClient.completeBatchInvocation({
             batchInvocationId: this.batchInvocationId,

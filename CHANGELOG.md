@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1
+
+- A CI run always prints `[TestChimp] Batch invocation id: <id>` at the end, even when there is no view link.
+
 ## 1.0.3
 
 - `TESTCHIMP_ENABLE_CODE_COVERAGE` is the name for the code coverage switch, in line with the other `TESTCHIMP_ENABLE_*` flags. `TESTCHIMP_CODE_COVERAGE` still works; when both are set, the new name wins.

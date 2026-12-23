@@ -292,7 +292,7 @@ export class CodeCoverageSession {
       return null;
     }
     if (!config) {
-      warn('TESTCHIMP_CODE_COVERAGE is set but .testchimp/coverage.json was not found. Run /testchimp setup code-coverage.');
+      warn('Code coverage is on but .testchimp/coverage.json was not found. Run /testchimp setup code-coverage.');
       return null;
     }
     const components: BrowserComponent[] = [];

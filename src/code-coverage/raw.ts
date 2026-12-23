@@ -44,8 +44,13 @@ export interface RawClientTest {
   snapshots?: RawSnapshot[];
 }
 
+/** `TESTCHIMP_ENABLE_CODE_COVERAGE`, or the older `TESTCHIMP_CODE_COVERAGE` when it is unset. */
+function codeCoverageFlag(env: NodeJS.ProcessEnv): string {
+  return (env.TESTCHIMP_ENABLE_CODE_COVERAGE || '').trim() || (env.TESTCHIMP_CODE_COVERAGE || '').trim();
+}
+
 export function isCodeCoverageEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return /^(1|true)$/i.test((env.TESTCHIMP_CODE_COVERAGE || '').trim());
+  return /^(1|true)$/i.test(codeCoverageFlag(env));
 }
 
 export type CodeCoverageMode = 'on' | 'off' | 'auto';
@@ -64,11 +69,11 @@ export function findCoverageConfig(startDir: string): string | null {
 }
 
 /**
- * `on` / `off` when TESTCHIMP_CODE_COVERAGE is set (1, true / 0, false, no, off). Unset: `auto` when the repo
+ * `on` / `off` when TESTCHIMP_ENABLE_CODE_COVERAGE (or TESTCHIMP_CODE_COVERAGE) is set (1, true / 0, false, no, off). Unset: `auto` when the repo
  * has `.testchimp/coverage.json`, so a configured project measures coverage without anyone remembering the flag.
  */
 export function resolveCodeCoverageMode(env: NodeJS.ProcessEnv, startDir: string): CodeCoverageMode {
-  const raw = (env.TESTCHIMP_CODE_COVERAGE || '').trim();
+  const raw = codeCoverageFlag(env);
   if (/^(1|true)$/i.test(raw)) return 'on';
   if (raw) return 'off';
   return findCoverageConfig(startDir) ? 'auto' : 'off';

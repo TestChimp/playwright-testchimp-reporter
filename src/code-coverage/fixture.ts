@@ -1,6 +1,6 @@
 /**
  * Playwright fixture: records client-side V8 coverage for every Chromium page a test opens, when
- * code coverage is on (TESTCHIMP_CODE_COVERAGE=1, or the reporter found .testchimp/coverage.json). Other browsers
+ * code coverage is on (TESTCHIMP_ENABLE_CODE_COVERAGE=1, or the reporter found .testchimp/coverage.json). Other browsers
  * are skipped silently. Runs in repos without coverage set up pay nothing.
  *
  * Capture: CDP Page.frameStartedNavigating + wraps of goto/reload/goBack/goForward + final stop take.

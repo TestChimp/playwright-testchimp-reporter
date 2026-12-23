@@ -160,7 +160,7 @@ export class TestChimpReporter implements Reporter {
 
   // Flag to indicate if reporter is properly configured
   private isEnabled: boolean = false;
-  /** Client code coverage (TESTCHIMP_CODE_COVERAGE=1); null when off or when it could not start. */
+  /** Client code coverage (TESTCHIMP_ENABLE_CODE_COVERAGE=1); null when off or when it could not start. */
   private codeCoverage: CodeCoverageSession | null = null;
   /** Coverage start-up; Playwright does not await onBegin, so onEnd waits for this before reading the session. */
   private codeCoverageStarting: Promise<void> | null = null;
@@ -982,8 +982,8 @@ export class TestChimpReporter implements Reporter {
     if (mode === 'off') return;
     // Set synchronously: Playwright forks workers without waiting for this async onBegin to finish.
     if (mode === 'auto') {
-      process.env.TESTCHIMP_CODE_COVERAGE = '1';
-      console.log('[TestChimp] code coverage on: this repo has .testchimp/coverage.json. Set TESTCHIMP_CODE_COVERAGE=0 to turn it off.');
+      process.env.TESTCHIMP_ENABLE_CODE_COVERAGE = '1';
+      console.log('[TestChimp] code coverage on: this repo has .testchimp/coverage.json. Set TESTCHIMP_ENABLE_CODE_COVERAGE=0 to turn it off.');
     }
     process.env.TESTCHIMP_CODE_COVERAGE_ACTIVE = '1';
     // Workers inherit this, so the fixture and the reporter agree on where raw coverage lives (and on the ready file).

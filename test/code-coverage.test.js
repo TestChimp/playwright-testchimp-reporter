@@ -148,6 +148,9 @@ describe('raw files', () => {
     fs.mkdirSync(testsDir, { recursive: true });
     assert.equal(raw.resolveCodeCoverageMode({}, testsDir), 'off');
     assert.equal(raw.resolveCodeCoverageMode({ TESTCHIMP_CODE_COVERAGE: '1' }, testsDir), 'on');
+    assert.equal(raw.resolveCodeCoverageMode({ TESTCHIMP_ENABLE_CODE_COVERAGE: '1' }, testsDir), 'on');
+    assert.equal(raw.resolveCodeCoverageMode({ TESTCHIMP_ENABLE_CODE_COVERAGE: '0', TESTCHIMP_CODE_COVERAGE: '1' }, testsDir), 'off');
+    assert.equal(raw.isCodeCoverageEnabled({ TESTCHIMP_ENABLE_CODE_COVERAGE: 'true' }), true);
 
     fs.mkdirSync(path.join(repo, '.testchimp'));
     fs.writeFileSync(path.join(repo, '.testchimp', 'coverage.json'), '{}');

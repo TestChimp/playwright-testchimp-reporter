@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.3
+
+- `TESTCHIMP_ENABLE_CODE_COVERAGE` is the name for the code coverage switch, in line with the other `TESTCHIMP_ENABLE_*` flags. `TESTCHIMP_CODE_COVERAGE` still works; when both are set, the new name wins.
+
 ## 1.0.2
 
 - Raw coverage files are deleted once the run's evidence is uploaded and its batch closed, so `.testchimp/coverage/raw/<batch>` no longer piles up under the tests folder (and cannot end up in a commit). They are kept when the upload or the close fails, when a build commit could not be resolved, and when a server collector is still waiting for `testchimp coverage collect`. Set `TESTCHIMP_COVERAGE_KEEP_RAW=1` to keep them anyway.

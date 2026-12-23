@@ -1,3 +1,4 @@
+import { useLogin, type LoginSession } from './login-axios';
 import axios, { AxiosInstance, AxiosError } from 'axios';
 import FormData from 'form-data';
 import http from 'http';
@@ -92,7 +93,13 @@ export class TestChimpApiClient {
   /** Set after the first failed feature flag ingest, so the run warns once. */
   private flagIngestWarned = false;
 
-  constructor(apiUrl: string, apiKey: string, projectId: string, verbose: boolean = false) {
+  constructor(
+    apiUrl: string,
+    apiKey: string,
+    projectId: string,
+    verbose: boolean = false,
+    login: LoginSession | null = null
+  ) {
     this.apiKey = apiKey;
     this.projectId = projectId;
     this.verbose = verbose;
@@ -110,11 +117,9 @@ export class TestChimpApiClient {
     // multipart uploads and Commons FileUpload then sees a truncated/invalid stream
     // ("Stream ended unexpectedly"). JSON POSTs still get the type from axios when
     // the body is a plain object.
-    const headers: Record<string, string> = {
-      'testchimp-api-key': apiKey,
-    };
+    const headers: Record<string, string> = login ? {} : { 'testchimp-api-key': apiKey };
     const trimmedProject = projectId?.trim();
-    if (trimmedProject) {
+    if (trimmedProject && !login) {
       headers['project-id'] = trimmedProject;
     }
 
@@ -132,6 +137,9 @@ export class TestChimpApiClient {
       httpAgent: UPLOAD_HTTP_AGENT,
       httpsAgent: UPLOAD_HTTPS_AGENT,
     });
+    if (login) {
+      for (const instance of [this.client, this.uploadClient]) useLogin(instance, login);
+    }
   }
 
   /** Resolved axios base URL (ingest / upload_attachment / ExploreChimp server routes). */

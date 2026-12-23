@@ -14,6 +14,8 @@
  */
 
 import axios, { AxiosInstance } from 'axios';
+import { findLoginSession } from '../testchimp-auth';
+import { useLogin } from '../login-axios';
 import FormData from 'form-data';
 import http from 'http';
 import https from 'https';
@@ -213,15 +215,16 @@ function pageUrlPayload(parts: PageUrlParts): Pick<AnalyzeDataSourcesRequest, 'p
 function createBackendClient(): AxiosInstance {
   const backendUrl = resolveCiIngestBaseUrl();
   const apiKey = process.env.TESTCHIMP_API_KEY?.trim() || '';
-  return axios.create({
+  const login = apiKey ? null : findLoginSession();
+  const client = axios.create({
     baseURL: backendUrl,
-    headers: {
-      'testchimp-api-key': apiKey,
-    },
+    headers: login ? {} : { 'testchimp-api-key': apiKey },
     timeout: 120000,
     httpAgent: EXPLORECHIMP_HTTP_AGENT,
     httpsAgent: EXPLORECHIMP_HTTPS_AGENT,
   });
+  if (login) useLogin(client, login);
+  return client;
 }
 
 async function uploadScreenshot(client: AxiosInstance, buffer: Buffer): Promise<string> {
@@ -565,7 +568,7 @@ export async function runExploreChimpMarkScreenState(
   const explorationId = readTestChimpBatchInvocationId(meta?.projectRootDir ?? process.cwd());
   const apiKey = process.env.TESTCHIMP_API_KEY?.trim() || '';
 
-  if (!meta || !explorationId || !apiKey) {
+  if (!meta || !explorationId || (!apiKey && !findLoginSession())) {
     console.warn(
       '[ExploreChimp] Missing ExploreChimp page wiring (installTrueCoverage + EXPLORECHIMP_ENABLED), TESTCHIMP_API_KEY, or TESTCHIMP_BATCH_INVOCATION_ID — skipping backend calls'
     );

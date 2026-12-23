@@ -1,3 +1,4 @@
+import { findLoginSession } from './testchimp-auth';
 import type {
   Reporter,
   FullConfig,
@@ -219,7 +220,15 @@ export class TestChimpReporter implements Reporter {
 
     // Initialize configuration from env vars (env vars take precedence)
     const apiKey = getEnvVar('TESTCHIMP_API_KEY', this.options.apiKey);
-    const projectId = getEnvVar('TESTCHIMP_PROJECT_ID', this.options.projectId);
+    let projectId = getEnvVar('TESTCHIMP_PROJECT_ID', this.options.projectId);
+    // No key: use the developer's `testchimp login` for the project in .testchimp/project.json.
+    const login = apiKey ? null : findLoginSession(process.cwd());
+    if (login) {
+      projectId = projectId || login.projectId;
+      process.env.TESTCHIMP_PROJECT_ID = projectId;
+      process.env.TESTCHIMP_BACKEND_URL = process.env.TESTCHIMP_BACKEND_URL || login.backendUrl;
+      if (login.ingressUrl) process.env.TESTCHIMP_INGRESS_URL = process.env.TESTCHIMP_INGRESS_URL || login.ingressUrl;
+    }
     this.testsFolder = getEnvVar('TESTCHIMP_TESTS_FOLDER', this.options.testsFolder) || 'tests';
     // Platform/repair: scriptservice via TESTCHIMP_PLATFORM_BACKEND_URL (TESTCHIMP_BACKEND_URL = featureservice for ai-wright).
     // CI: ingest host via TESTCHIMP_INGRESS_URL, or SaaS featureservice→ingress rewrite, else ingress default.
@@ -242,14 +251,14 @@ export class TestChimpReporter implements Reporter {
 
     // In repair mode we allow reporting to scriptservice localhost without an API key.
     // (API client still requires a header value, so we pass a dummy string.)
-    if (!apiKey && this.options.executionMode !== 'repair') {
-      console.warn('[TestChimp] Missing TESTCHIMP_API_KEY. Reporting disabled.');
+    if (!apiKey && !login && this.options.executionMode !== 'repair') {
+      console.warn('[TestChimp] Not authenticated: run `testchimp login` (CI: set TESTCHIMP_API_KEY). Reporting disabled.');
       this.isEnabled = false;
       await this.maybeRunSmartSmokeSelection(suite, null);
       return;
     }
 
-    this.apiClient = new TestChimpApiClient(backendUrl, apiKey || 'local-repair', projectId || '', this.options.verbose);
+    this.apiClient = new TestChimpApiClient(backendUrl, apiKey || 'local-repair', projectId || '', this.options.verbose, login);
     this.isEnabled = true;
     this.codeCoverageStarting = this.startCodeCoverage();
     setStartingCodeCoverage(this.codeCoverageStarting);

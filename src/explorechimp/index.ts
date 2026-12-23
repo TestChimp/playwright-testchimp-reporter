@@ -14,7 +14,7 @@
  */
 
 import axios, { AxiosInstance } from 'axios';
-import { findLoginSession } from '../testchimp-auth';
+import { findLoginSession } from '@testchimp/auth';
 import { useLogin } from '../login-axios';
 import FormData from 'form-data';
 import http from 'http';

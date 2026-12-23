@@ -1,5 +1,5 @@
 import type { AxiosInstance } from 'axios';
-import type { LoginSession } from './testchimp-auth';
+import type { LoginSession } from '@testchimp/auth';
 
 export type { LoginSession };
 

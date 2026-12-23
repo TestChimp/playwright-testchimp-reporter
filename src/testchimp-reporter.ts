@@ -1,4 +1,4 @@
-import { findLoginSession } from './testchimp-auth';
+import { findLoginSession } from '@testchimp/auth';
 import type {
   Reporter,
   FullConfig,

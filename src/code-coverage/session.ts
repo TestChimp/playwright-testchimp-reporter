@@ -210,6 +210,22 @@ async function resolveServerSha(sv: ServerCollector, head: string, env: NodeJS.P
   return head;
 }
 
+/** Paths touched between two commits under `roots` (both sides of a rename), or null when the diff cannot be read. */
+async function changedBetween(repo: any, fromSha: string, toSha: string, roots: string[]): Promise<Set<string> | null> {
+  if (typeof repo.diff !== 'function') return null;
+  try {
+    const entries: { oldPath: string | null; newPath: string | null }[] = await repo.diff(fromSha, toSha, roots);
+    const out = new Set<string>();
+    for (const e of entries) {
+      if (e.oldPath) out.add(e.oldPath);
+      if (e.newPath) out.add(e.newPath);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 async function withRetry<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
   let last: unknown;
   for (let i = 0; i < attempts; i++) {
@@ -639,11 +655,21 @@ export class CodeCoverageSession {
           continue;
         }
         // Same question as at start: if the answer changed, the counters belong to a different build.
-        const nowHead = sv.buildSha?.from === undefined || sv.buildSha.from === 'head' ? ((await this.repo.resolveCommit('HEAD')) ?? this.headSha) : this.headSha;
+        const fromHead = sv.buildSha?.from === undefined || sv.buildSha.from === 'head';
+        const nowHead = fromHead ? ((await this.repo.resolveCommit('HEAD')) ?? this.headSha) : this.headSha;
         const wanted = await resolveServerSha(sv, nowHead, env, this.ctx);
         const startWanted = this.startShas.get(sv.key);
-        const sha = wanted ? await this.fullSha(wanted) : undefined;
+        let sha = wanted ? await this.fullSha(wanted) : undefined;
         const startSha = startWanted ? await this.fullSha(startWanted) : undefined;
+        // A moved HEAD does not change the running build: keep it, minus files that differ between the two commits.
+        let moved: Set<string> | null = null;
+        if (fromHead && sha && startSha && startSha !== sha) {
+          moved = await changedBetween(this.repo, startSha, sha, this.sourceRootsOf(sv.component));
+          if (moved) {
+            this.log(`code coverage: HEAD moved ${startSha.slice(0, 8)}..${sha.slice(0, 8)} during the run; ${sv.component} (${sv.type}) is attributed to ${startSha.slice(0, 8)}${moved.size ? ` without ${moved.size} changed file(s)` : ''}.`);
+            sha = startSha;
+          }
+        }
         if (sha && startSha !== sha) {
           results.set(sv.key, { status: 'CODE_COLLECTOR_INVALID_SHA', buildSha: sha });
           this.log(`code coverage: ${sv.component} (${sv.type}) was running ${startSha ? startSha.slice(0, 8) : 'an unknown build'} at the start and ${sha.slice(0, 8)} at the end; its coverage is not used.`);
@@ -664,6 +690,15 @@ export class CodeCoverageSession {
           if (dropped) this.log(`code coverage: ${sv.component}: ${dropped} file(s) running on the server differ from commit ${sha.slice(0, 8)} and were ignored.`);
           if (dropped && !r.cov.size) {
             results.set(sv.key, { status: 'CODE_COLLECTOR_INVALID_SHA', buildSha: sha });
+            continue;
+          }
+        }
+        if (moved?.size) {
+          let dropped = 0;
+          for (const p of moved) if (r.cov.delete(p)) dropped++;
+          if (dropped && !r.cov.size) {
+            results.set(sv.key, { status: 'CODE_COLLECTOR_INVALID_SHA', buildSha: sha });
+            this.log(`code coverage: every file ${sv.component} (${sv.type}) ran changed while HEAD moved; its coverage is not used.`);
             continue;
           }
         }
@@ -696,6 +731,11 @@ export class CodeCoverageSession {
   }
 
   /** A lowercase full SHA that exists locally (fetching it if needed), or undefined. */
+  private sourceRootsOf(component: string): string[] {
+    const c = (this.config.components as any[]).find((x) => x.name === component);
+    return ((c?.sourceRoots as string[]) ?? []).map((r) => r || '.');
+  }
+
   private async fullSha(ref: string): Promise<string | undefined> {
     try {
       const r = ref.trim();

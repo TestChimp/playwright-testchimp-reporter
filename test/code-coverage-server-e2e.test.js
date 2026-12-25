@@ -129,6 +129,24 @@ describe('server code coverage end to end', { skip: !lib && 'code-coverage lib n
     assert.equal(close.collectors.find((c) => c.collectorType === 'node-inspector').status, 'CODE_COLLECTOR_INVALID_SHA');
   });
 
+  it('keeps coverage when HEAD moves during the run without touching the source roots', async (t) => {
+    const { calls, api, env, repo, hit, git } = await setup(t);
+    const startSha = git('rev-parse', 'HEAD').trim();
+    const session = await CodeCoverageSession.begin({ api, lib, batchId: 'srv-moved', cwd: repo, env, log: () => {} });
+    await hit();
+    fs.writeFileSync(path.join(repo, 'NOTES.md'), 'release prep\n');
+    git('add', 'NOTES.md');
+    git('commit', '-q', '-m', 'docs only');
+    await session.finish();
+    const evidence = calls.filter((c) => c[0] === 'evidence').flatMap((c) => c[1].evidence);
+    assert.ok(evidence.some((e) => e.coveredRelLines.length > 0), 'coverage survives the move');
+    assert.ok(evidence.every((e) => e.buildSha === startSha), 'attributed to the commit the server was running');
+    const close = calls.find((c) => c[0] === 'close')[1];
+    const collector = close.collectors.find((c) => c.collectorType === 'node-inspector');
+    assert.equal(collector.status, 'CODE_COLLECTOR_OK');
+    assert.equal(collector.buildSha, startSha);
+  });
+
   it('rejects coverage from a server running older code than HEAD (stale process)', async (t) => {
     const { calls, api, env, repo, hit, git } = await setup(t);
     // The server started on the first commit; a newer commit exists by the time the batch opens.

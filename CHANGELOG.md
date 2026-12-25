@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1
+
+- Server code coverage is kept when the checked-out commit moves during the run, for example when another commit lands on the branch. The reporter compares the two commits under the component's source roots, leaves out only the files that changed, and attributes the rest to the commit the server was running. Before, the whole collector was reported as `CODE_COLLECTOR_INVALID_SHA`. A collector whose `buildSha` comes from `env` or `url` must still report the same build at the start and the end.
+
 ## 1.2.0
 
 - Browser code coverage is converted much faster. Each script's source map was parsed and walked again for every test, and merging a test's hits cost time in proportion to the whole bundle's function list, so a large dev bundle (for example Create React App) could add an hour after a 20 minute suite. Each bundle is now prepared once per run. On a 200-test benchmark with a 1 MB bundle, conversion went from 45 s to 2 s, with identical evidence. Upgrade `@testchimp/code-coverage` to 0.5.0 for the full gain; older versions still benefit from the reporter-side fixes.

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.0
+
+- Browser code coverage is converted much faster. Each script's source map was parsed and walked again for every test, and merging a test's hits cost time in proportion to the whole bundle's function list, so a large dev bundle (for example Create React App) could add an hour after a 20 minute suite. Each bundle is now prepared once per run. On a 200-test benchmark with a 1 MB bundle, conversion went from 45 s to 2 s, with identical evidence. Upgrade `@testchimp/code-coverage` to 0.5.0 for the full gain; older versions still benefit from the reporter-side fixes.
+- Client tests are converted while the suite runs, after each test ends, so the end of the run only converts the last few before uploading and closing the batch. Set `TESTCHIMP_COVERAGE_INCREMENTAL=0` to convert everything at the end as before.
+- The final coverage log line includes how long each conversion stage took.
+- When two Playwright runs share a tests folder, the reporter no longer deletes the other run's `.testchimp-batch-invocation-id` or warns with `ENOENT` when it is already gone. It warns once at start when the file holds another run's id; set `TESTCHIMP_BATCH_ID_FILE` per run to keep them apart.
+
 ## 1.1.1
 
 - A CI run always prints `[TestChimp] Batch invocation id: <id>` at the end, even when there is no view link.

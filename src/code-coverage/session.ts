@@ -17,6 +17,7 @@ import {
   removeRawBatchDir,
   scriptsForTest,
   type RawClientTest,
+  type RawScript,
 } from './raw';
 import { createServerCollectors, type ServerCollector, type ServerLib } from './server-collectors';
 
@@ -41,6 +42,9 @@ export interface CoverageLib extends Partial<ServerLib> {
   normalizeSourcePath(raw: string, opts?: { repoRoot?: string; pathMap?: Record<string, string> }): string | null;
   buildEvidence(files: Iterable<any>, cov: Map<string, any>, side: 'CLIENT' | 'SERVER'): { units: UnitEvidence[] };
   mergeEvidence(list: UnitEvidence[]): UnitEvidence[];
+  /** 0.5.0+: per-script source-map cache for v8ToLines, and incremental evidence merging. */
+  createV8PrepCache?(): Map<string, unknown>;
+  EvidenceAccumulator?: new () => EvidenceSink;
   mergeCoverage(into: Map<string, any>, from: Map<string, any>): Map<string, any>;
   buildTestBitsets(ids: Iterable<string>, coveredByTest: Map<string, Set<string>>): { functionIds: string[]; tests: Record<string, string> };
   SCANNER_VERSION: string;
@@ -54,6 +58,57 @@ export interface UnitEvidence {
   executableRelLines: number[];
   coveredRelLines: number[];
 }
+
+interface EvidenceSink {
+  add(units: Iterable<UnitEvidence>): void;
+  values(): UnitEvidence[];
+}
+
+/** For code-coverage libraries before 0.5.0: merges in batches so the cost is not paid again for every test. */
+class FallbackAccumulator implements EvidenceSink {
+  private merged: UnitEvidence[] = [];
+  private pending: UnitEvidence[] = [];
+  constructor(private readonly merge: (list: UnitEvidence[]) => UnitEvidence[]) {}
+  add(units: Iterable<UnitEvidence>): void {
+    for (const u of units) this.pending.push(u);
+    if (this.pending.length > 50_000) this.flush();
+  }
+  values(): UnitEvidence[] {
+    this.flush();
+    return this.merged;
+  }
+  private flush(): void {
+    if (!this.pending.length) return;
+    this.merged = this.merge([...this.merged, ...this.pending]);
+    this.pending = [];
+  }
+}
+
+/** Client conversion in progress: everything kept between raw test files. */
+interface ClientState {
+  batchDir: string;
+  shas: Map<string, string>;
+  scope: (p: string) => any;
+  byUrl: (url: string) => string | null;
+  cache: any;
+  io: { readFile(p: string): string | undefined; fetchText(url: string): Promise<string | undefined> };
+  clientPathMap?: Record<string, string>;
+  prepCache?: Map<string, unknown>;
+  inventories: Map<string, RawScript | undefined>;
+  inventoryByComponent: Map<string, Map<string, any>>;
+  /** Paths already given to inventoryAtCommit, including ones it had nothing for. */
+  scanned: Map<string, Set<string>>;
+  buildShaOf: Map<string, string>;
+  coveredByTest: Map<string, Set<string>>;
+  evidence: EvidenceSink;
+  touched: Set<string>;
+  done: Set<string>;
+  processed: number;
+  ms: Record<string, number>;
+}
+
+/** Tries at resolving the browser build commit during the run before leaving it to the end. */
+const MAX_CLIENT_START_ATTEMPTS = 5;
 
 export interface CoverageApi {
   codeCoverageBatchOpen(body: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -259,6 +314,11 @@ export class CodeCoverageSession {
   }
 
   private readonly testchimpIdByRunnerId = new Map<string, string>();
+  private clientState?: ClientState;
+  private clientQueue: Promise<void> = Promise.resolve();
+  private clientClosed = false;
+  private clientIncrementalOff = false;
+  private clientStartAttempts = 0;
 
   /** Server collectors that started (a test that began before they did is only partly measured). */
   get startedServerCount(): number {
@@ -416,7 +476,8 @@ export class CodeCoverageSession {
     return undefined;
   }
 
-  private ioFor(): { readFile(p: string): string | undefined; fetchText(url: string): Promise<string | undefined> } {
+  /** `cacheText` keeps fetched maps in memory; not needed when the library caches each script's prepared map. */
+  private ioFor(cacheText = true): { readFile(p: string): string | undefined; fetchText(url: string): Promise<string | undefined> } {
     const maps = this.components.find((c) => c.sourceMaps)?.sourceMaps;
     const cache = new Map<string, Promise<string | undefined>>();
     const fetcher = this.ctx.fetchText ?? defaultFetchText;
@@ -441,7 +502,7 @@ export class CodeCoverageSession {
               : maps?.from === 'inline'
                 ? Promise.resolve(undefined)
                 : fetcher(url);
-          cache.set(url, hit);
+          if (cacheText) cache.set(url, hit);
         }
         return hit;
       },
@@ -487,33 +548,37 @@ export class CodeCoverageSession {
     let uploaded = false;
     let closed = false;
     try {
+      this.clientClosed = true;
+      await this.clientQueue;
       const clientFiles = listClientTestFiles(batchDir);
-      // Peek meta build sha without loading every client JSON into memory.
-      const metaProbe: RawClientTest[] = [];
-      for (const f of clientFiles.slice(0, 20)) {
-        const t = readClientTestFile(f);
-        if (t?.metaBuildSha) metaProbe.push(t);
-      }
-      const shas = new Map<string, string>();
-      for (const c of this.components) {
-        if (!clientFiles.length) {
-          results.set(`${c.name}|browser`, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: '' });
-          continue;
+      let state = this.clientState;
+      if (state) {
+        for (const [name, sha] of state.shas) results.set(`${name}|browser`, { status: 'CODE_COLLECTOR_OK', buildSha: sha });
+      } else {
+        const { shas, unresolved } = await this.resolveClientShas(batchDir, clientFiles);
+        for (const c of this.components) {
+          const sha = shas.get(c.name);
+          if (!clientFiles.length) {
+            results.set(`${c.name}|browser`, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: '' });
+          } else if (sha) {
+            results.set(`${c.name}|browser`, { status: 'CODE_COLLECTOR_OK', buildSha: sha });
+          } else {
+            const wanted = unresolved.get(c.name);
+            results.set(`${c.name}|browser`, { status: 'CODE_COLLECTOR_UNRESOLVED', buildSha: '' });
+            this.log(`code coverage: cannot resolve the build commit for ${c.name}${wanted ? ` (${wanted.slice(0, 40)})` : ''}; raw files are kept under ${batchDir}.`);
+          }
         }
-        const wanted = await this.resolveBuildSha(c, metaProbe.length ? metaProbe : readClientTests(batchDir));
-        const sha = wanted ? await this.fullSha(wanted) : undefined;
-        if (!sha) {
-          results.set(`${c.name}|browser`, { status: 'CODE_COLLECTOR_UNRESOLVED', buildSha: '' });
-          this.log(`code coverage: cannot resolve the build commit for ${c.name}${wanted ? ` (${wanted.slice(0, 40)})` : ''}; raw files are kept under ${batchDir}.`);
-          continue;
-        }
-        shas.set(c.name, sha);
-        results.set(`${c.name}|browser`, { status: 'CODE_COLLECTOR_OK', buildSha: sha });
+        if (shas.size) state = await this.newClientState(batchDir, shas);
       }
-      if (shas.size || serverUnits.length) {
-        const clientCount = await this.uploadEvidenceStreaming(batchDir, clientFiles, shas, serverUnits, noteMem);
-        if (shas.size && clientCount === 0) {
-          for (const name of shas.keys()) results.set(`${name}|browser`, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: shas.get(name)! });
+      if (state) {
+        for (const file of clientFiles) {
+          if (!state.done.has(file)) await this.ingestClientFile(state, file);
+        }
+      }
+      if (state || serverUnits.length) {
+        const clientCount = await this.uploadEvidence(state, serverUnits, noteMem);
+        if (state && clientCount === 0) {
+          for (const [name, sha] of state.shas) results.set(`${name}|browser`, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: sha });
         }
       }
       uploaded = true;
@@ -643,94 +708,183 @@ export class CodeCoverageSession {
     }
   }
 
-  /**
-   * Stream client JSON one file at a time: peak heap ≈ inventories touched so far + one test's cov,
-   * not N× full CRA inventories.
-   */
-  private async uploadEvidenceStreaming(
+  private async resolveClientShas(
     batchDir: string,
     clientFiles: string[],
-    shas: Map<string, string>,
+  ): Promise<{ shas: Map<string, string>; unresolved: Map<string, string | undefined> }> {
+    const shas = new Map<string, string>();
+    const unresolved = new Map<string, string | undefined>();
+    if (!clientFiles.length) return { shas, unresolved };
+    // Peek meta build sha without loading every client JSON into memory.
+    const metaProbe: RawClientTest[] = [];
+    for (const f of clientFiles.slice(0, 20)) {
+      const t = readClientTestFile(f);
+      if (t?.metaBuildSha) metaProbe.push(t);
+    }
+    for (const c of this.components) {
+      const wanted = await this.resolveBuildSha(c, metaProbe.length ? metaProbe : readClientTests(batchDir));
+      const sha = wanted ? await this.fullSha(wanted) : undefined;
+      if (sha) shas.set(c.name, sha);
+      else unresolved.set(c.name, wanted);
+    }
+    return { shas, unresolved };
+  }
+
+  private async newClientState(batchDir: string, shas: Map<string, string>): Promise<ClientState> {
+    const lib = this.ctx.lib;
+    const scope = this.scope();
+    const tree: Map<string, string> = await this.repo.lsTree(this.headSha);
+    const prepCache = lib.createV8PrepCache?.();
+    const mergedClientPathMap = Object.assign({}, ...this.components.map((c) => c.pathMap ?? {}));
+    return {
+      batchDir,
+      shas,
+      scope,
+      byUrl: makeUrlPathResolver(tree.keys(), (p) => !!scope(p)),
+      cache: new lib.FileInventoryCache(),
+      io: this.ioFor(!prepCache),
+      clientPathMap: Object.keys(mergedClientPathMap).length ? mergedClientPathMap : undefined,
+      prepCache,
+      inventories: new Map(),
+      inventoryByComponent: new Map(),
+      scanned: new Map(),
+      buildShaOf: new Map(),
+      coveredByTest: new Map(),
+      evidence: lib.EvidenceAccumulator ? new lib.EvidenceAccumulator() : new FallbackAccumulator(lib.mergeEvidence),
+      touched: new Set(),
+      done: new Set(),
+      processed: 0,
+      ms: { read: 0, lines: 0, inventory: 0, evidence: 0 },
+    };
+  }
+
+  /** Converts one raw client test into the state. A file that cannot be parsed yet is left for a later pass. */
+  private async ingestClientFile(state: ClientState, file: string): Promise<void> {
+    const lib = this.ctx.lib;
+    const { batchDir, ms, scope } = state;
+    let t0 = performance.now();
+    const t = readClientTestFile(file);
+    if (!t) return;
+    state.done.add(file);
+    const scripts = scriptsForTest(batchDir, t, state.inventories).map((s) => ({
+      url: s.url,
+      scriptId: s.sourceHash,
+      functions: s.functions,
+    }));
+    let t1 = performance.now();
+    ms.read += t1 - t0;
+    const repoRoot: string = this.repo.root;
+    const cov = await lib.v8ToLines(scripts, {
+      getSource: (s: any) => readScript(batchDir, s.scriptId),
+      io: state.io,
+      normalize: (resolved: string) =>
+        lib.normalizeSourcePath(resolved, { repoRoot, pathMap: state.clientPathMap }) ?? (/^https?:\/\//i.test(resolved) ? state.byUrl(resolved) : null),
+      prepCache: state.prepCache,
+    });
+    t0 = performance.now();
+    ms.lines += t0 - t1;
+    for (const p of cov.keys()) state.touched.add(p);
+
+    const pathsByComponent = new Map<string, string[]>();
+    for (const p of cov.keys()) {
+      const m = scope(p);
+      if (!m || !state.shas.has(m.component.name)) continue;
+      (pathsByComponent.get(m.component.name) ?? pathsByComponent.set(m.component.name, []).get(m.component.name)!).push(p);
+    }
+    const unitsForTest: UnitEvidence[] = [];
+    for (const [name, paths] of pathsByComponent) {
+      const sha = state.shas.get(name)!;
+      let inventory = state.inventoryByComponent.get(name);
+      if (!inventory) state.inventoryByComponent.set(name, (inventory = new Map()));
+      let scanned = state.scanned.get(name);
+      if (!scanned) state.scanned.set(name, (scanned = new Set()));
+      const fresh = paths.filter((p) => !scanned!.has(p));
+      if (fresh.length) {
+        t1 = performance.now();
+        for (const p of fresh) scanned.add(p);
+        const more: Map<string, any> = await lib.inventoryAtCommit(this.repo, sha, { paths: fresh, scope, cache: state.cache });
+        for (const [p, f] of more) inventory.set(p, f);
+        ms.inventory += performance.now() - t1;
+      }
+      t1 = performance.now();
+      const files = paths.map((p) => inventory!.get(p)).filter((f) => f !== undefined);
+      const { units } = lib.buildEvidence(files, cov, 'CLIENT');
+      for (const u of units) {
+        if (u.componentName !== name) continue;
+        unitsForTest.push(u);
+        state.buildShaOf.set(`${u.functionId}|CLIENT`, sha);
+      }
+      ms.evidence += performance.now() - t1;
+    }
+    if (unitsForTest.length) {
+      t1 = performance.now();
+      state.coveredByTest.set(t.ref, new Set(unitsForTest.filter((u) => u.coveredRelLines.length > 0).map((u) => u.functionId)));
+      state.evidence.add(unitsForTest);
+      ms.evidence += performance.now() - t1;
+    }
+    state.processed++;
+  }
+
+  /**
+   * Converts client tests that finished since the last call, while the suite is still running, so the end of the
+   * run only has the last few left. Called after each test; never throws and never blocks the caller.
+   */
+  convertFinishedClientTests(): void {
+    if (this.clientClosed || this.clientIncrementalOff || !this.components.length) return;
+    if (/^(0|false|no|off)$/i.test(((this.ctx.env ?? process.env).TESTCHIMP_COVERAGE_INCREMENTAL || '').trim())) return;
+    this.clientQueue = this.clientQueue
+      .then(async () => {
+        if (this.clientClosed) return;
+        const batchDir = batchRawDir(this.ctx.batchId, this.ctx.env ?? process.env, this.ctx.cwd ?? process.cwd());
+        const files = listClientTestFiles(batchDir);
+        if (!files.length) return;
+        if (!this.clientState) {
+          if (++this.clientStartAttempts > MAX_CLIENT_START_ATTEMPTS) {
+            this.clientIncrementalOff = true;
+            return;
+          }
+          const { shas, unresolved } = await this.resolveClientShas(batchDir, files);
+          // Only start once every browser component resolves; finish() then reports exactly as it would have.
+          if (unresolved.size) return;
+          this.clientState = await this.newClientState(batchDir, shas);
+        }
+        const state = this.clientState;
+        for (const file of files) {
+          if (this.clientClosed) return;
+          if (state.done.has(file)) continue;
+          await this.ingestClientFile(state, file);
+          await new Promise((r) => setImmediate(r));
+        }
+      })
+      .catch((e) => {
+        // finish() starts over from the raw files.
+        this.clientIncrementalOff = true;
+        this.clientState = undefined;
+        this.log(`code coverage: converting client tests during the run failed (${(e as Error).message}); converting them at the end instead.`);
+      });
+  }
+
+  private async uploadEvidence(
+    state: ClientState | undefined,
     serverUnits: { units: UnitEvidence[]; sha: string }[] = [],
     noteMem?: (at: string) => void,
   ): Promise<number> {
     const lib = this.ctx.lib;
-    const io = this.ioFor();
-    const repoRoot: string = this.repo.root;
-
-    const scope = this.scope();
-    const tree: Map<string, string> = await this.repo.lsTree(this.headSha);
-    const byUrl = makeUrlPathResolver(tree.keys(), (p) => !!scope(p));
-    const cache = new lib.FileInventoryCache();
-    // Per-component inventory cache keyed by sorted path set fingerprint — rebuilt as touched grows.
-    const inventoryByComponent = new Map<string, { pathsKey: string; files: Map<string, any> }>();
-    const buildShaOf = new Map<string, string>();
-    const coveredByTest = new Map<string, Set<string>>();
-    let batchClientUnits: UnitEvidence[] = [];
-    const touched = new Set<string>();
-
-    let processed = 0;
-    for (const file of clientFiles) {
-      const t = readClientTestFile(file);
-      if (!t) continue;
-      const scripts = scriptsForTest(batchDir, t).map((s) => ({
-        url: s.url,
-        scriptId: s.sourceHash,
-        functions: s.functions,
-      }));
-      const mergedClientPathMap = Object.assign({}, ...this.components.map((c) => c.pathMap ?? {}));
-      const clientPathMap = Object.keys(mergedClientPathMap).length ? mergedClientPathMap : undefined;
-      const cov = await lib.v8ToLines(scripts, {
-        getSource: (s: any) => readScript(batchDir, s.scriptId),
-        io,
-        normalize: (resolved: string) =>
-          lib.normalizeSourcePath(resolved, { repoRoot, pathMap: clientPathMap }) ?? (/^https?:\/\//i.test(resolved) ? byUrl(resolved) : null),
-      });
-      for (const p of cov.keys()) touched.add(p);
-
-      const unitsForTest: UnitEvidence[] = [];
-      const pathsByComponent = new Map<string, string[]>();
-      for (const p of cov.keys()) {
-        const m = scope(p);
-        if (!m || !shas.has(m.component.name)) continue;
-        (pathsByComponent.get(m.component.name) ?? pathsByComponent.set(m.component.name, []).get(m.component.name)!).push(p);
-      }
-      for (const [name, paths] of pathsByComponent) {
-        const sha = shas.get(name)!;
-        const pathsKey = [...paths].sort().join('\0');
-        let invEntry = inventoryByComponent.get(name);
-        // Expand inventory when this test touches new paths for the component.
-        const needExpand = !invEntry || paths.some((p) => !invEntry!.files.has(p));
-        if (needExpand) {
-          const allPaths = [...new Set([...(invEntry ? invEntry.files.keys() : []), ...paths])];
-          const inventory = await lib.inventoryAtCommit(this.repo, sha, { paths: allPaths, scope, cache });
-          invEntry = { pathsKey, files: inventory };
-          inventoryByComponent.set(name, invEntry);
-        }
-        const { units } = lib.buildEvidence(invEntry!.files.values(), cov, 'CLIENT');
-        for (const u of units) {
-          if (u.componentName !== name) continue;
-          unitsForTest.push(u);
-          buildShaOf.set(`${u.functionId}|CLIENT`, sha);
-        }
-      }
-      if (unitsForTest.length) {
-        coveredByTest.set(t.ref, new Set(unitsForTest.filter((u) => u.coveredRelLines.length > 0).map((u) => u.functionId)));
-        batchClientUnits = lib.mergeEvidence([...batchClientUnits, ...unitsForTest]);
-      }
-      processed++;
-      if (processed === 1 || processed % 25 === 0) noteMem?.(`client-test-${processed}`);
-      // Drop per-test cov/units; only bitset ids and merged batch units are retained.
-    }
     noteMem?.('after-client-stream');
-
+    const buildShaOf = state?.buildShaOf ?? new Map<string, string>();
+    const coveredByTest = state?.coveredByTest ?? new Map<string, Set<string>>();
     for (const { units, sha } of serverUnits) for (const u of units) buildShaOf.set(`${u.functionId}|SERVER`, sha);
-    const merged = lib.mergeEvidence([...batchClientUnits, ...serverUnits.flatMap((x) => x.units)]);
+    const merged = [...(state?.evidence.values() ?? []), ...lib.mergeEvidence(serverUnits.flatMap((x) => x.units))];
     if (!merged.length) {
       this.log('code coverage: no repo functions were covered (check source maps and sourceRoots).');
       return 0;
     }
-    this.log(`code coverage: streamed ${processed} client test file(s); touched ${touched.size} path(s); ${merged.length} unit(s).`);
+    const processed = state?.processed ?? 0;
+    const timing = state ? Object.entries(state.ms).map(([k, v]) => `${k} ${(v / 1000).toFixed(1)}s`).join(', ') : '';
+    this.log(
+      `code coverage: streamed ${processed} client test file(s); touched ${state?.touched.size ?? 0} path(s); ${merged.length} unit(s).` +
+        (timing ? ` Client conversion: ${timing}.` : ''),
+    );
     const chunks = chunkEvidence(merged);
     for (const [i, chunk] of chunks.entries()) {
       await withRetry(() => this.ctx.api.ingestCodeFunctionEvidence({

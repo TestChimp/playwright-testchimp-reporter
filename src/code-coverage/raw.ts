@@ -202,7 +202,10 @@ export function readInventory(batchDir: string, hash: string): RawScript | undef
 export function writeClientTest(batchDir: string, test: RawClientTest): string {
   const file = path.join(batchDir, 'client', `${safeName(test.ref)}.json`);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(test));
+  // The reporter converts these while the suite runs, so it must never see a half-written file.
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(test));
+  fs.renameSync(tmp, file);
   return file;
 }
 
@@ -241,12 +244,20 @@ export function readClientTests(batchDir: string): RawClientTest[] {
  * Scripts to feed v8ToLines for one test: inventory (full) for each seen hash, overlaid with hit counts.
  * Falls back to legacy snapshots[] when present without seen/hits.
  */
-export function scriptsForTest(batchDir: string, test: RawClientTest): RawScript[] {
+export function scriptsForTest(
+  batchDir: string,
+  test: RawClientTest,
+  inventories?: Map<string, RawScript | undefined>,
+): RawScript[] {
   if (test.hits || test.seen) {
     const byHash = new Map<string, RawScript>();
     for (const hash of test.seen ?? []) {
-      const inv = readInventory(batchDir, hash);
-      if (inv) byHash.set(hash, { url: inv.url, sourceHash: hash, functions: inv.functions.map(cloneFn) });
+      let inv: RawScript | undefined;
+      if (!inventories) inv = readInventory(batchDir, hash);
+      else if (inventories.has(hash)) inv = inventories.get(hash);
+      else inventories.set(hash, (inv = readInventory(batchDir, hash)));
+      // Functions are shared with the cache: overlayHits copies one before changing it.
+      if (inv) byHash.set(hash, { url: inv.url, sourceHash: hash, functions: inv.functions.slice() });
     }
     for (const hit of test.hits ?? []) {
       const cur = byHash.get(hit.sourceHash);
@@ -281,17 +292,33 @@ function cloneFn(f: V8FunctionCoverage): V8FunctionCoverage {
   };
 }
 
+function fnKey(f: V8FunctionCoverage): string {
+  return `${f.functionName ?? ''}|${f.ranges[0]?.startOffset ?? 0}:${f.ranges[0]?.endOffset ?? 0}`;
+}
+
+/** Entries of `into` may be shared with other tests, so each one is cloned before its first change. */
 function overlayHits(into: V8FunctionCoverage[], hits: V8FunctionCoverage[]): void {
+  const index = new Map<string, number>();
+  for (let i = 0; i < into.length; i++) {
+    const k = fnKey(into[i]);
+    if (!index.has(k)) index.set(k, i);
+  }
+  const owned = new Set<number>();
   for (const h of hits) {
     if (!h.ranges?.some((r) => r.count > 0)) continue;
-    const key = `${h.functionName ?? ''}|${h.ranges[0]?.startOffset ?? 0}:${h.ranges[0]?.endOffset ?? 0}`;
-    const existing = into.find(
-      (f) => `${f.functionName ?? ''}|${f.ranges[0]?.startOffset ?? 0}:${f.ranges[0]?.endOffset ?? 0}` === key,
-    );
-    if (!existing) {
+    const key = fnKey(h);
+    const at = index.get(key);
+    if (at === undefined) {
+      index.set(key, into.length);
+      owned.add(into.length);
       into.push(cloneFn(h));
       continue;
     }
+    if (!owned.has(at)) {
+      into[at] = cloneFn(into[at]);
+      owned.add(at);
+    }
+    const existing = into[at];
     for (const r of h.ranges) {
       if (r.count <= 0) continue;
       const hit = existing.ranges.find((x) => x.startOffset === r.startOffset && x.endOffset === r.endOffset);

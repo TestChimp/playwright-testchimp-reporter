@@ -84,6 +84,15 @@ interface TestExecutionState {
   attemptNumber: number;
 }
 
+function readFileIfExists(filePath: string): string | undefined {
+  try {
+    return fs.readFileSync(filePath, 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined;
+    throw e;
+  }
+}
+
 function resolveDurationMs(
   reportedDurationMs: number | undefined,
   startedAtMillis: number,
@@ -587,6 +596,7 @@ export class TestChimpReporter implements Reporter {
   }
 
   async onTestEnd(test: TestCase, result: TestResult): Promise<void> {
+    this.codeCoverage?.convertFinishedClientTests();
     // Playwright does not await onTestEnd; register so onEnd can drain before exit.
     const work = this.runTrackedOnTestEnd(test, result);
     this.inFlightTestEndWork.add(work);
@@ -1064,6 +1074,13 @@ export class TestChimpReporter implements Reporter {
     const filePath = getTestChimpBatchInvocationFilePath(rootDir);
     try {
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      const existing = readFileIfExists(filePath)?.trim();
+      if (existing && existing !== this.batchInvocationId) {
+        console.warn(
+          `[TestChimp] ${filePath} already holds batch ${existing}: another Playwright run may be using this folder. ` +
+            'Set TESTCHIMP_BATCH_ID_FILE to a different path per run to keep them apart.'
+        );
+      }
       fs.writeFileSync(filePath, this.batchInvocationId, 'utf8');
       this.batchInvocationFileWrittenPath = filePath;
       this.shouldUnlinkBatchInvocationFile = true;
@@ -1229,9 +1246,13 @@ export class TestChimpReporter implements Reporter {
   private unlinkSuiteBatchInvocationFileIfWritten(): void {
     if (!this.shouldUnlinkBatchInvocationFile || !this.batchInvocationFileWrittenPath) return;
     try {
-      fs.unlinkSync(this.batchInvocationFileWrittenPath);
+      // Another run in the same folder may have replaced or removed it; that file is not ours to delete.
+      const current = readFileIfExists(this.batchInvocationFileWrittenPath)?.trim();
+      if (current === this.batchInvocationId) fs.unlinkSync(this.batchInvocationFileWrittenPath);
     } catch (e) {
-      console.warn('[TestChimp] Could not remove batch invocation id file:', e);
+      if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        console.warn('[TestChimp] Could not remove batch invocation id file:', e);
+      }
     } finally {
       this.shouldUnlinkBatchInvocationFile = false;
       this.batchInvocationFileWrittenPath = null;

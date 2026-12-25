@@ -14,6 +14,16 @@ const { CodeCoverageSession } = require('../dist/code-coverage/session.js');
 
 const freePort = () => new Promise((res) => { const s = net.createServer().listen(0, () => { const p = s.address().port; s.close(() => res(p)); }); });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// A spawned node server can take several seconds to listen while other test files load the machine.
+async function waitForServer(port, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try { await fetch(`http://127.0.0.1:${port}/`); return; } catch (e) {
+      if (Date.now() > deadline) throw new Error(`test server on port ${port} did not start within ${timeoutMs} ms: ${e.message}`);
+      await sleep(100);
+    }
+  }
+}
 
 describe('server code coverage end to end', { skip: !lib && 'code-coverage lib not available' }, () => {
   async function setup(t) {
@@ -47,7 +57,7 @@ describe('server code coverage end to end', { skip: !lib && 'code-coverage lib n
 
     const child = spawn(process.execPath, [`--inspect=127.0.0.1:${inspect}`, path.join(repo, 'api/src/server.js')], { env: { ...process.env, PORT: String(port) }, stdio: 'ignore' });
     t.after(() => child.kill());
-    for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${port}/`); break; } catch { await sleep(100); } }
+    await waitForServer(port);
 
     const calls = [];
     const api = {
@@ -176,7 +186,7 @@ describe('server code coverage end to end', { skip: !lib && 'code-coverage lib n
       stdio: 'ignore',
     });
     t.after(() => child.kill());
-    for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${port}/`); break; } catch { await sleep(100); } }
+    await waitForServer(port);
 
     const calls = [];
     const api = {

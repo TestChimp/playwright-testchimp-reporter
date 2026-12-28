@@ -26,6 +26,12 @@ export type TrackedPage = {
   navigation?: unknown;
   /** The test debugs or measures this page itself. */
   aside?: boolean;
+  /** The `page` fixture's page: it keeps the waits it had before other pages were recorded. */
+  primary?: boolean;
+  /** The one wait for the `page` fixture's recorder to start. */
+  attaching?: Promise<unknown>;
+  /** The `page` fixture has taken everything at its teardown. */
+  done?: boolean;
   /** A line has been logged for this page. */
   noted?: boolean;
   /** Ends the waits on this page when it stops being able to answer. */
@@ -40,6 +46,8 @@ type Tracking = {
   aside: WeakSet<object>;
   /** Time this test has lost waiting for pages that did not answer. */
   lostMs: number;
+  /** Set while the `page` fixture's page is about to be created. */
+  primaryNext?: boolean;
 };
 
 const STATE = Symbol.for('testchimp.pageTracking');
@@ -50,6 +58,11 @@ const OWN_SESSION = Symbol.for('testchimp.pageTracking.newCDPSession');
 /** How long a page may stay silent before it is given up on, and in total per test. */
 const PATIENCE_MS = 400;
 const LEAST_MS = 20;
+/** The waits for the `page` fixture's page, unchanged since before other pages were recorded. */
+const PAGE_ATTACH_MS = 3000;
+const PAGE_NAVIGATION_MS = 2000;
+const PAGE_BUILD_SHA_MS = 2000;
+const PAGE_END_MS = 5000;
 
 export function tracking(): Tracking {
   const g = globalThis as any;
@@ -58,6 +71,12 @@ export function tracking(): Tracking {
 
 export function startTest(): void {
   tracking().lostMs = 0;
+  tracking().primaryNext = false;
+}
+
+/** The next page to be tracked is the `page` fixture's. */
+export function expectFixturePage(): void {
+  tracking().primaryNext = true;
 }
 
 /** For work that does not wait on a page. */
@@ -114,7 +133,7 @@ async function waitFor(entry: TrackedPage, work: Promise<unknown>, giveUp = true
       state.lostMs += limit;
       // A recorder that does start after all was slow on a healthy page: that time is not held against the rest.
       if (!giveUp) void done.then(() => (state.lostMs = Math.max(0, state.lostMs - limit)));
-      if (giveUp && limit >= PATIENCE_MS / 2) entry.dead = true;
+      if (giveUp && !entry.primary && limit >= PATIENCE_MS / 2) entry.dead = true;
       note(entry, NO_ANSWER);
       resolve();
     };
@@ -138,6 +157,13 @@ function take(entry: TrackedPage): Promise<void> | undefined {
 /** The end of a test: what the page has run so far, and optionally its build sha. */
 export async function takeAtTestEnd(entry: TrackedPage, withBuildSha: boolean): Promise<string | undefined> {
   if (!entry.records) return undefined;
+  if (entry.primary && !entry.closed) {
+    const own = entry.recorder;
+    if (!own?.recording) return undefined;
+    const sha = withBuildSha ? await bounded(own.buildSha(), PAGE_BUILD_SHA_MS) : undefined;
+    await bounded(own.snapshot(), PAGE_END_MS);
+    return sha;
+  }
   if (!entry.closed && !entry.aside) await waitFor(entry, entry.ready, false);
   const recorder = entry.recorder;
   if (!recorder) return undefined;
@@ -229,7 +255,7 @@ const entries = (pick: (entry: TrackedPage) => boolean): TrackedPage[] =>
 
 /** Before a context or browser closes. A navigation in flight must end as it would without us, so no waiting. */
 function beforeCloseAll(pick: (entry: TrackedPage) => boolean): Promise<unknown> | undefined {
-  const closing = entries(pick);
+  const closing = entries((e) => !e.done && pick(e));
   if (closing.some((e) => e.navigation)) {
     closing.forEach((e) => note(e, 'a page was closed while navigating'));
     return undefined;
@@ -257,7 +283,8 @@ function beforePageClose(page: any): Promise<unknown> | undefined {
 
 const beforeNavigation: Before = (page) => {
   const [entry] = entries((e) => e.page === page);
-  return entry && take(entry);
+  if (!entry?.primary) return entry && take(entry);
+  return entry.recorder?.hasScripts() ? bounded(entry.recorder.snapshot(), PAGE_NAVIGATION_MS) : undefined;
 };
 
 /** The test wants these pages' debugger or counters: hand them over before it starts. */
@@ -424,8 +451,10 @@ function track(page: any): TrackedPage | undefined {
     ready: Promise.resolve(),
     closed: false,
     aside,
+    primary: state.primaryNext,
     interrupts: new Set(),
   };
+  state.primaryNext = false;
   state.pages.set(page, entry);
   wrapClass(page, {
     goto: { before: beforeNavigation },
@@ -448,5 +477,15 @@ function track(page: any): TrackedPage | undefined {
 /** Records a page and waits, briefly at most, until its recorder has started. */
 export function attached(page: any): Promise<unknown> | undefined {
   const entry = track(page);
-  return entry?.records && !entry.aside ? waitFor(entry, entry.ready, false) : undefined;
+  if (!entry?.records || entry.aside) return undefined;
+  if (entry.primary) return (entry.attaching ??= bounded(entry.ready, PAGE_ATTACH_MS));
+  return waitFor(entry, entry.ready, false);
+}
+
+/** The `page` fixture's page: recorded with that fixture's own waits. */
+export function attachedFixturePage(page: any): Promise<unknown> | undefined {
+  const entry = track(page);
+  tracking().primaryNext = false;
+  if (entry) entry.primary = true;
+  return attached(page);
 }

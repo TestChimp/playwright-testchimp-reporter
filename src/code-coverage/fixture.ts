@@ -22,7 +22,8 @@ import {
   startTest,
   takeAtTestEnd,
   tracking,
-  attached,
+  attachedFixturePage,
+  expectFixturePage,
   watchBrowser,
   watchBrowserType,
   watchContext,
@@ -159,8 +160,18 @@ export function extendWebCodeCoverage(test: any): any {
       },
       { auto: true },
     ],
+    // Set up just before the `page` fixture opens its page (dependencies are set up in the order they are named).
+    _testchimpFixturePage: async (
+      // eslint-disable-next-line no-empty-pattern, @typescript-eslint/no-explicit-any
+      {}: any,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      use: any,
+    ) => {
+      expectFixturePage();
+      await use(undefined);
+    },
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    page: async ({ page }: any, use: any, testInfo: any) => {
+    page: async ({ _testchimpFixturePage, page }: any, use: any, testInfo: any) => {
       if (isMobilePlatform(platformFromTestInfo(testInfo))) {
         await use(page);
         return;
@@ -169,8 +180,8 @@ export function extendWebCodeCoverage(test: any): any {
       try {
         const browser = page.context().browser?.();
         if (browser) watchBrowser(browser);
+        await attachedFixturePage(page);
         await watchContext(page.context());
-        await attached(page);
       } catch (e) {
         // eslint-disable-next-line no-console
         console.warn(`[TestChimp] code coverage could not attach to a page: ${(e as Error).message}`);
@@ -179,7 +190,10 @@ export function extendWebCodeCoverage(test: any): any {
         await use(page);
       } finally {
         const entry = tracking().pages.get(page);
-        if (entry) testInfo[META_BY_TEST] = await takeAtTestEnd(entry, true);
+        if (entry) {
+          testInfo[META_BY_TEST] = await takeAtTestEnd(entry, true);
+          entry.done = true;
+        }
       }
     },
   });

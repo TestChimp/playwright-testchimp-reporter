@@ -7,7 +7,7 @@ Browser code coverage now includes pages that were missed. Your numbers may rise
 - Pages the test opens itself are recorded: `browser.newPage()`, `browser.newContext()`, an overridden `page` fixture, `beforeAll` pages, `launchPersistentContext` and `chromium.launch()`, popups, and the first load of a second tab.
 - Opening a popup no longer loses what the test ran before it.
 - Calling `installTestChimp` twice, also from two copies of the package, no longer loses browser coverage.
-- Recording gives way to your test. A page that cannot answer (open dialog, navigation in flight, crash, busy script) is not waited for, and its coverage is partly missing; one line in the log says so.
+- Recording gives way to your test. A page that cannot answer (open dialog, navigation in flight, crash, busy script) is not waited for, and its coverage is partly missing; one line in the log says so. This applies to the pages added in this version; the `page` fixture waits as long as it did before.
 - A test that uses the Debugger, DOMDebugger or Profiler through its own CDP session, or `page.coverage`, is left alone: TestChimp stops recording those pages, so your own data is complete.
 - A `debugger` statement in the app no longer hangs a test while code coverage is on.
 - Report steps and errors for `page.goto`, `reload`, `goBack` and `goForward` point at your test again, not at a file inside this package. A second or later navigation on a page that you await only later can still lose its location.

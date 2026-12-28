@@ -27,6 +27,11 @@ export interface RecorderOptions {
    * Later takes only contribute count>0 hits into the recorder's merged hit map.
    */
   onInventory?(hash: string, script: RawScript): void;
+  /**
+   * Source hash of a script this page's debugger does not know. Pages of one site can share a renderer (a popup,
+   * for example), and then a take on one of them returns (and resets) the counts of the others' scripts.
+   */
+  resolveElsewhere?(scriptId: string, url: string): Promise<string | undefined>;
 }
 
 /** Only scripts that can map to repo source: page scripts served over http(s) or from file. */
@@ -85,6 +90,7 @@ export class PageCoverageRecorder {
   /** Scripts whose full function list (including never-run functions) was emitted via onInventory. */
   private readonly fullySeen = new Set<string>();
   private readonly hashByScriptId = new Map<string, string>();
+  private readonly urlByScriptId = new Map<string, string>();
   /** Merged count>0 functions per sourceHash. */
   private readonly hitsByHash = new Map<string, { url: string; functions: HitFn[] }>();
   private readonly onNav: (payload: any) => void;
@@ -101,10 +107,16 @@ export class PageCoverageRecorder {
     };
   }
 
-  async start(): Promise<void> {
+  /** `beforeCounting` runs once this page's scripts are known, before its counters are reset. */
+  async start(beforeCounting?: () => Promise<unknown> | undefined): Promise<void> {
     await this.cdp.send('Profiler.enable');
+    this.cdp.on('Debugger.scriptParsed', (s: any) => this.urlByScriptId.set(s.scriptId, s.url));
+    // With the debugger enabled a `debugger` statement in the app pauses the page for our session: resume it, or
+    // the test hangs. (Debugger.setSkipAllPauses does not survive navigations.)
+    this.cdp.on('Debugger.paused', () => void this.cdp.send('Debugger.resume').catch(() => undefined));
     await this.cdp.send('Debugger.enable');
     await this.cdp.send('Page.enable');
+    await beforeCounting?.();
     try {
       const tree = await this.cdp.send('Page.getFrameTree');
       this.mainFrameId = tree?.frameTree?.frame?.id;
@@ -149,7 +161,8 @@ export class PageCoverageRecorder {
     }
     for (const s of taken?.result ?? []) {
       if (!isTrackableScriptUrl(s.url)) continue;
-      const hash = await this.sourceHashOf(s.scriptId);
+      const hash =
+        (await this.sourceHashOf(s.scriptId)) ?? (await this.opts.resolveElsewhere?.(s.scriptId, s.url));
       if (!hash) continue;
       const allFns: V8FunctionCoverage[] = s.functions ?? [];
       if (!this.fullySeen.has(hash)) {
@@ -169,6 +182,19 @@ export class PageCoverageRecorder {
     }
   }
 
+  /** What ran since the previous drain. The page keeps being recorded. */
+  async drain(): Promise<RecorderResult> {
+    await this.snapshot();
+    const result = this.result();
+    this.hitsByHash.clear();
+    return result;
+  }
+
+  /** Hash of a script for another page's recorder; only when this page knows the same id under the same URL. */
+  async hashFor(scriptId: string, url: string): Promise<string | undefined> {
+    return this.urlByScriptId.get(scriptId) === url ? this.sourceHashOf(scriptId) : undefined;
+  }
+
   async stop(): Promise<RecorderResult> {
     if (this.polling) clearInterval(this.polling);
     this.polling = undefined;
@@ -185,6 +211,10 @@ export class PageCoverageRecorder {
       this.started = false;
       await this.cdp.detach().catch(() => undefined);
     }
+    return this.result();
+  }
+
+  private result(): RecorderResult {
     const hits: RawScript[] = [];
     for (const [sourceHash, v] of this.hitsByHash) {
       if (v.functions.length) hits.push({ url: v.url, sourceHash, functions: v.functions });

@@ -850,3 +850,26 @@ describe('jacoco-tcp classesDirs and Kotlin report paths', () => {
     assert.strictEqual(r('/x/y/z.rs'), null);
   });
 });
+
+describe('jacoco-tcp agent gone at the end of the run', () => {
+  const fs = require('fs'); const os = require('os'); const path = require('path');
+
+  it('suggests the coverage teardown, as the Node message does', async (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-jacoco-gone-'));
+    fs.mkdirSync(path.join(tmp, 'build/classes'), { recursive: true });
+    const logs = [];
+    t.mock.method(console, 'log', (line) => logs.push(String(line)));
+    let dumps = 0;
+    const gone = new Error('connect ECONNREFUSED. Is the app running with -javaagent:jacocoagent.jar=output=tcpserver,address=127.0.0.1,port=6300?');
+    const jvmLib = {
+      ...lib,
+      ensureJacocoCli: async () => '/fake/jacococli.jar',
+      jacocoDump: async () => { if (++dumps > 1) throw gone; },
+    };
+    const comps = [{ name: 'api', sourceRoots: ['src'], collectors: [{ type: 'jacoco-tcp', endpoint: '127.0.0.1:6300', classesDir: 'build/classes' }] }];
+    const [collector] = createServerCollectors(comps, { lib: jvmLib, repoRoot: tmp, repoFiles: new Set(), batchId: 'gone', env: { TESTCHIMP_COVERAGE_DIR: tmp }, cwd: tmp });
+    await collector.start();
+    await assert.rejects(collector.collect(), gone);
+    assert.match(logs.join('\n'), /lost the JaCoCo agent at 127\.0\.0\.1:6300.*globalTeardown: require\.resolve\('@testchimp\/playwright\/coverage-teardown'\)/);
+  });
+});

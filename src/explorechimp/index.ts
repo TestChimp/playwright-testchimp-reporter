@@ -548,7 +548,8 @@ function getMeta(page: ExploreChimpTarget): ExploreChimpPageMeta | undefined {
 export async function runExploreChimpMarkScreenState(
   page: unknown,
   screenName: string,
-  stateName?: string
+  stateName?: string,
+  stepTest?: { step: (name: string, fn: () => Promise<void>) => Promise<void> }
 ): Promise<void> {
   const target = page as ExploreChimpTarget;
   const screen = String(screenName ?? '').trim();
@@ -562,9 +563,10 @@ export async function runExploreChimpMarkScreenState(
   const sources = parseExploreChimpSources();
   const meta = getMeta(target);
   const platform = meta?.platform ?? 'web';
-  const { test } = pwRequire(testRuntimeModuleForPlatform(platform)) as {
-    test: { step: (name: string, fn: () => Promise<void>) => Promise<void> };
-  };
+  // The caller's `test` when it gave one: loading Playwright from the current folder can find another copy.
+  const test =
+    stepTest ??
+    (pwRequire(testRuntimeModuleForPlatform(platform)) as { test: NonNullable<typeof stepTest> }).test;
   const explorationId = readTestChimpBatchInvocationId(meta?.projectRootDir ?? process.cwd());
   const apiKey = process.env.TESTCHIMP_API_KEY?.trim() || '';
 

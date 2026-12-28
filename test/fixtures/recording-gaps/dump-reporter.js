@@ -16,6 +16,6 @@ module.exports = class {
       .filter((a) => a.name === 'testchimp-api-coverage')
       .flatMap((a) => JSON.parse(a.body.toString()))
       .map((i) => new URL(i.endpoint, 'http://x').pathname);
-    fs.appendFileSync(process.env.TC_DUMP, JSON.stringify({ title: test.title, status: result.status, api, steps }) + '\n');
+    fs.appendFileSync(process.env.TC_DUMP, JSON.stringify({ title: test.title, status: result.status, duration: result.duration, error: result.error?.message, api, steps }) + '\n');
   }
 };

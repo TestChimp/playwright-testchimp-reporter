@@ -1,13 +1,12 @@
 /**
  * Playwright fixtures: record client-side V8 coverage for every Chromium page a test opens, when
- * code coverage is on (TESTCHIMP_ENABLE_CODE_COVERAGE=1, or the reporter found .testchimp/coverage.json), and
- * API calls made by those pages when API capture is on. Other browsers are skipped for coverage silently.
- * Runs with both off pay nothing.
+ * code coverage is on (TESTCHIMP_ENABLE_CODE_COVERAGE=1, or the reporter found .testchimp/coverage.json). Other
+ * browsers are skipped silently. Runs in repos without coverage set up pay nothing.
  *
  * Capture: CDP Page.frameStartedNavigating + wraps of goto/reload/goBack/goForward and of close + a take at the
  * end of each test. Optional TESTCHIMP_COVERAGE_POLL_MS enables a safety-net poller.
  */
-import { type RecorderResult } from './recorder';
+import { mergeRanges, type RecorderResult } from './recorder';
 import {
   batchRawDir,
   coverageReadyTimeoutMs,
@@ -19,18 +18,25 @@ import {
   type RawClientTest,
 } from './raw';
 import {
-  API_COVERAGE_ATTACHMENT_NAME,
-  drainApiCoverageInteractions,
-  isApiCoverageEnabled,
-} from '../api-coverage/capture';
-import { bounded, tracking, trackPage, watchBrowser, watchBrowserType, watchContext } from '../page-tracking';
+  bounded,
+  startTest,
+  takeAtTestEnd,
+  tracking,
+  attached,
+  watchBrowser,
+  watchBrowserType,
+  watchContext,
+} from '../page-tracking';
 import { isMobilePlatform, platformFromTestInfo } from '../project-type';
 import { readTestChimpBatchInvocationId } from '../utils';
 
-const META_SHA = `(() => { const m = document.querySelector('meta[name="testchimp-build-sha"]'); return m ? m.getAttribute('content') : null; })()`;
+const functionKey = (f: RecorderResult['hits'][number]['functions'][number]) =>
+  `${f.functionName}|${f.ranges[0]?.startOffset}:${f.ranges[0]?.endOffset}`;
 
-function mergeResults(into: RecorderResult, from: RecorderResult): void {
-  for (const h of from.seen) if (!into.seen.includes(h)) into.seen.push(h);
+/** Linear in the number of functions and ranges: it runs once per page a test opened. */
+export function mergeResults(into: RecorderResult, from: RecorderResult): void {
+  const seen = new Set(into.seen);
+  for (const h of from.seen) if (!seen.has(h)) into.seen.push(h);
   const byHash = new Map(into.hits.map((s) => [s.sourceHash, s]));
   for (const hit of from.hits) {
     const cur = byHash.get(hit.sourceHash);
@@ -40,37 +46,15 @@ function mergeResults(into: RecorderResult, from: RecorderResult): void {
       continue;
     }
     // Prefer longer function lists; counts already max-merged in the recorder.
-    const seenKeys = new Set(
-      cur.functions.map((f) => `${f.functionName}|${f.ranges[0]?.startOffset}:${f.ranges[0]?.endOffset}`),
-    );
+    const byKey = new Map(cur.functions.map((f) => [functionKey(f), f]));
     for (const f of hit.functions) {
-      const k = `${f.functionName}|${f.ranges[0]?.startOffset}:${f.ranges[0]?.endOffset}`;
-      if (!seenKeys.has(k)) {
+      const existing = byKey.get(functionKey(f));
+      if (existing) mergeRanges(existing.ranges, f.ranges);
+      else {
         cur.functions.push(f);
-        seenKeys.add(k);
-      } else {
-        const existing = cur.functions.find(
-          (x) => `${x.functionName}|${x.ranges[0]?.startOffset}:${x.ranges[0]?.endOffset}` === k,
-        );
-        if (existing) {
-          for (const r of f.ranges) {
-            const er = existing.ranges.find((x) => x.startOffset === r.startOffset && x.endOffset === r.endOffset);
-            if (er) er.count = Math.max(er.count, r.count);
-            else existing.ranges.push({ ...r });
-          }
-        }
+        byKey.set(functionKey(f), f);
       }
     }
-  }
-}
-
-/** `<meta name="testchimp-build-sha">` of the page, when it has one and is still open. */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function metaBuildShaOf(page: any): Promise<string | undefined> {
-  try {
-    return ((await bounded(page.evaluate(META_SHA), 2000)) as string | null | undefined) || undefined;
-  } catch {
-    return undefined;
   }
 }
 
@@ -83,28 +67,19 @@ async function finishTest(testInfo: any): Promise<void> {
   const state = tracking();
   const { batchDir } = state;
   const merged: RecorderResult = { seen: [], hits: [] };
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const interactions: any[] = [];
   let metaBuildSha: string | undefined = testInfo[META_BY_TEST];
   let recorded = false;
   await Promise.all(
     [...state.pages.values()].map(async (entry) => {
-      await bounded(entry.ready, 4000);
+      const sha = await takeAtTestEnd(entry, !metaBuildSha);
+      metaBuildSha ??= sha;
       if (entry.recorder) {
         recorded = true;
-        if (!metaBuildSha && !entry.closed) metaBuildSha = await metaBuildShaOf(entry.page);
-        mergeResults(merged, (await bounded(entry.recorder.drain(), 5000)) ?? { seen: [], hits: [] });
+        mergeResults(merged, entry.recorder.collect());
       }
-      if (state.apiCapture) interactions.push(...((await bounded(drainApiCoverageInteractions(entry.page), 5000)) ?? []));
       if (entry.closed) state.pages.delete(entry.page);
     }),
   );
-  if (interactions.length) {
-    await testInfo.attach(API_COVERAGE_ATTACHMENT_NAME, {
-      body: JSON.stringify(interactions),
-      contentType: 'application/json',
-    });
-  }
   if (!batchDir || !recorded) return;
   // The app may be gone by the time the reporter converts the data: keep each script's source map now.
   const mapJobs: Promise<unknown>[] = [];
@@ -133,9 +108,7 @@ async function finishTest(testInfo: any): Promise<void> {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function extendWebCodeCoverage(test: any): any {
-  const coverage = isCodeCoverageActive();
-  const apiCapture = isApiCoverageEnabled();
-  if (!coverage && !apiCapture) return test;
+  if (!isCodeCoverageActive()) return test;
   const readyTimeoutMs = coverageReadyTimeoutMs();
   return test.extend({
     // Once per worker, before its first test and hooks: wait until the reporter has opened the batch and attached
@@ -145,13 +118,12 @@ export function extendWebCodeCoverage(test: any): any {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       async ({ playwright }: any, use: any, workerInfo: any) => {
         const state = tracking();
-        const batchId = coverage ? readTestChimpBatchInvocationId(workerInfo?.config?.rootDir) : undefined;
+        const batchId = readTestChimpBatchInvocationId(workerInfo?.config?.rootDir);
         if (batchId && !(await waitForCoverageReady(batchRawDir(batchId), readyTimeoutMs))) {
           // eslint-disable-next-line no-console
           console.warn(`[TestChimp] code coverage was not ready after ${readyTimeoutMs} ms; tests start anyway and early server calls may not be measured.`);
         }
         state.batchDir = batchId ? batchRawDir(batchId) : undefined;
-        state.apiCapture = apiCapture;
         try {
           watchBrowserType(playwright.chromium);
         } catch (e) {
@@ -162,7 +134,6 @@ export function extendWebCodeCoverage(test: any): any {
           await use(undefined);
         } finally {
           state.batchDir = undefined;
-          state.apiCapture = false;
           state.pages.clear();
         }
       },
@@ -172,6 +143,7 @@ export function extendWebCodeCoverage(test: any): any {
     _testchimpPageTracking: [
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       async ({ _testchimpCodeCoverageReady }: any, use: any, testInfo: any) => {
+        startTest();
         try {
           await use(undefined);
         } finally {
@@ -198,7 +170,7 @@ export function extendWebCodeCoverage(test: any): any {
         const browser = page.context().browser?.();
         if (browser) watchBrowser(browser);
         await watchContext(page.context());
-        await trackPage(page);
+        await attached(page);
       } catch (e) {
         // eslint-disable-next-line no-console
         console.warn(`[TestChimp] code coverage could not attach to a page: ${(e as Error).message}`);
@@ -206,10 +178,8 @@ export function extendWebCodeCoverage(test: any): any {
       try {
         await use(page);
       } finally {
-        if (tracking().batchDir) {
-          await bounded(tracking().pages.get(page)?.recorder?.snapshot() ?? Promise.resolve(), 2000);
-          testInfo[META_BY_TEST] = await metaBuildShaOf(page);
-        }
+        const entry = tracking().pages.get(page);
+        if (entry) testInfo[META_BY_TEST] = await takeAtTestEnd(entry, true);
       }
     },
   });

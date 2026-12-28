@@ -2,13 +2,15 @@
 
 ## 1.3.2
 
-Browser code coverage and API capture now include pages that were missed. Your numbers may rise after upgrading without any new tests.
+Browser code coverage now includes pages that were missed. Your numbers may rise after upgrading without any new tests. API capture is unchanged.
 
-- Pages the test opens itself are recorded: `browser.newPage()`, `browser.newContext()`, an overridden `page` fixture, `beforeAll` pages, `launchPersistentContext` and `chromium.launch()`, popups, and the first load of a second tab. Calls that only the browser can see on those pages now count towards API coverage, and with capture on their request and response bodies are uploaded like those of the `page` fixture.
+- Pages the test opens itself are recorded: `browser.newPage()`, `browser.newContext()`, an overridden `page` fixture, `beforeAll` pages, `launchPersistentContext` and `chromium.launch()`, popups, and the first load of a second tab.
 - Opening a popup no longer loses what the test ran before it.
 - Calling `installTestChimp` twice, also from two copies of the package, no longer loses browser coverage.
+- Recording gives way to your test. A page that cannot answer (open dialog, navigation in flight, crash, busy script) is not waited for, and its coverage is partly missing; one line in the log says so.
+- A test that uses the Debugger, DOMDebugger or Profiler through its own CDP session, or `page.coverage`, is left alone: TestChimp stops recording those pages, so your own data is complete.
 - A `debugger` statement in the app no longer hangs a test while code coverage is on.
-- Report steps and errors for `page.goto`, `reload`, `goBack` and `goForward` point at your test again, not at a file inside this package.
+- Report steps and errors for `page.goto`, `reload`, `goBack` and `goForward` point at your test again, not at a file inside this package. A second or later navigation on a page that you await only later can still lose its location.
 - `markScreenState` uses the `test` object you installed on, so it no longer fails when the current folder holds another copy of Playwright.
 - A browser component that maps no functions is named in the log, with a hint about source maps.
 - When the JaCoCo agent is gone at the end of a run, the log suggests the coverage teardown.

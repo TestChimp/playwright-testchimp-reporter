@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.1
+
+- Stop logging request details on failed uploads. A failed request now logs its status (or network error code) and message only.
+
 ## 1.3.0
 
 - API operation capture now includes calls made through Playwright's API client: the `request` fixture (in tests, fixtures and `beforeEach`/`afterEach`), `page.request`, `context.request`, and contexts created with `request.newContext()`. Before, only calls from the browser page were counted. Your API coverage may rise after upgrading without any new tests.

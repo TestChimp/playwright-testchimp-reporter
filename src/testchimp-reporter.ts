@@ -1,4 +1,5 @@
 import { findLoginSession } from '@testchimp/auth';
+import { describeRequestError } from './request-error';
 import type {
   Reporter,
   FullConfig,
@@ -495,7 +496,7 @@ export class TestChimpReporter implements Reporter {
           }),
         };
         const p = this.apiClient.repairStepEnd(jobId, event).catch((err) => {
-          console.error(`[TestChimp] repair_step_end failed jobId=${jobId}:`, err instanceof Error ? err.message : err);
+          console.error(`[TestChimp] repair_step_end failed jobId=${jobId}:`, describeRequestError(err));
         });
         this.pushPendingForJob(jobId, p);
       }
@@ -583,7 +584,7 @@ export class TestChimpReporter implements Reporter {
             }
           },
           (err) => {
-            console.error(`[TestChimp] platform/step_end failed jobId=${jobId}:`, err instanceof Error ? err.message : err);
+            console.error(`[TestChimp] platform/step_end failed jobId=${jobId}:`, describeRequestError(err));
             }
           );
           this.pushPendingForJob(jobId, p);
@@ -617,7 +618,7 @@ export class TestChimpReporter implements Reporter {
         try {
           await this.ensureExploreChimpJourneyExecutionEnd(test, result, executionSnapshot);
         } catch (e) {
-          console.error('[TestChimp] ExploreChimp journey_execution_end (onTestEnd finally guard) failed:', e);
+          console.error('[TestChimp] ExploreChimp journey_execution_end (onTestEnd finally guard) failed:', describeRequestError(e));
         }
       }
     }
@@ -670,7 +671,7 @@ export class TestChimpReporter implements Reporter {
       }));
       await this.apiClient.ingestApiOperationInteractions(enriched, this.ingestIdentityContext(test));
     } catch (err) {
-      console.error('[TestChimp] Failed to ingest API operation interactions (non-fatal):', err);
+      console.error('[TestChimp] Failed to ingest API operation interactions (non-fatal):', describeRequestError(err));
     }
   }
 
@@ -728,7 +729,7 @@ export class TestChimpReporter implements Reporter {
       }));
       await this.apiClient.ingestFeatureFlagEvaluations(evaluations, this.ingestIdentityContext(test));
     } catch (err) {
-      console.error('[TestChimp] Failed to ingest feature flag evaluations (non-fatal):', err);
+      console.error('[TestChimp] Failed to ingest feature flag evaluations (non-fatal):', describeRequestError(err));
     }
   }
 
@@ -772,7 +773,7 @@ export class TestChimpReporter implements Reporter {
         try {
           await this.apiClient.repairTestEnd(jobId, summary);
         } catch (e) {
-          console.error(`[TestChimp] repair_test_end failed jobId=${jobId}:`, e);
+          console.error(`[TestChimp] repair_test_end failed jobId=${jobId}:`, describeRequestError(e));
         }
       }
       await this.ingestTestSideCaptureIfPresent(test, result, {});
@@ -887,7 +888,7 @@ export class TestChimpReporter implements Reporter {
     } catch (error) {
       console.error(
         `[TestChimp] ingest_diag after_ingest_error baseUrl=${JSON.stringify(this.apiClient.getBaseUrl())} test=${JSON.stringify(test.title)}`,
-        error
+        describeRequestError(error)
       );
       // Best-effort: still forward coverage even when the smarttest execution report failed to ingest.
       await this.ingestTestSideCaptureIfPresent(test, result, {});
@@ -945,7 +946,7 @@ export class TestChimpReporter implements Reporter {
             );
           }
         } catch (e) {
-          console.error('[TestChimp] complete_batch_invocation failed:', e);
+          console.error('[TestChimp] complete_batch_invocation failed:', describeRequestError(e));
         }
       }
       // Best-effort: if a test never ran onTestEnd's finally (worker/process edge cases), still close open ExploreChimp journeys.
@@ -980,7 +981,7 @@ export class TestChimpReporter implements Reporter {
           } catch (e) {
             console.error(
               `[TestChimp] onEnd: ExploreChimp journey_execution_end safety net failed for ${execution.testCase.title}:`,
-              e
+              describeRequestError(e)
             );
           }
         }
@@ -992,7 +993,7 @@ export class TestChimpReporter implements Reporter {
           try {
             await this.apiClient.explorechimpExplorationEnd({ explorationId });
           } catch (e) {
-            console.error('[TestChimp] explorechimp/exploration_end failed:', e);
+            console.error('[TestChimp] explorechimp/exploration_end failed:', describeRequestError(e));
           }
         } else if (explorationId && suppressExplorationEnd) {
           console.log('[TestChimp] ExploreChimp exploration_end suppressed by TESTCHIMP_SUPPRESS_EXPLORECHIMP_EXPLORATION_END=true');
@@ -1185,7 +1186,7 @@ export class TestChimpReporter implements Reporter {
         selected = mustInclude;
         console.warn(
           `[TestChimp] Smart-smoke selection API failed; falling back to related∪tagged (${selected.length}):`,
-          e
+          describeRequestError(e)
         );
         if (selected.length === 0 && suiteCandidates.length > 0) {
           selected = this.naiveLocalSuiteSlice(suiteCandidates, smoke);
@@ -1293,7 +1294,7 @@ export class TestChimpReporter implements Reporter {
             await this.attachScreenshotsToFailingSteps(execution.steps, result.attachments);
             console.log(`[TestChimp] platform/test_end pre-send: screenshot attach done jobId=${jobId}`);
           } catch (e) {
-            console.error(`[TestChimp] platform/test_end pre-send: screenshot attach failed jobId=${jobId}:`, e);
+            console.error(`[TestChimp] platform/test_end pre-send: screenshot attach failed jobId=${jobId}:`, describeRequestError(e));
           }
         }
         jobDetail = this.buildFinalJobDetailForPlatform(test, result, paths.testName, execution.steps);
@@ -1317,7 +1318,7 @@ export class TestChimpReporter implements Reporter {
           console.log(`[TestChimp] platform/test_end pre-send: no video uploaded jobId=${jobId}`);
         }
       } catch (prepError) {
-        console.error(`[TestChimp] platform/test_end pre-send failed; continuing with fallback payload jobId=${jobId}:`, prepError);
+        console.error(`[TestChimp] platform/test_end pre-send failed; continuing with fallback payload jobId=${jobId}:`, describeRequestError(prepError));
       }
       if (this.platformStepEndEnabled) {
         await this.drainPendingForJob(jobId);
@@ -1332,7 +1333,7 @@ export class TestChimpReporter implements Reporter {
         await platformTestEndPromise;
         console.log(`[TestChimp] platform/test_end sent: ${test.title} jobId=${jobId} retryAttemptLogs=${jobDetail.retryAttemptLogs?.length ?? 0}`);
       } catch (error) {
-        console.error(`[TestChimp] platform/test_end failed for ${test.title}:`, error);
+        console.error(`[TestChimp] platform/test_end failed for ${test.title}:`, describeRequestError(error));
       }
     }
 
@@ -1417,7 +1418,7 @@ export class TestChimpReporter implements Reporter {
     } catch (e) {
       console.error(
         `[TestChimp] journey_execution_end FAILED journeyExecutionId=${journeyExecutionId} explorationId=${explorationId} test="${test.title}" retry=${result.retry}:`,
-        e
+        describeRequestError(e)
       );
     }
   }
@@ -1699,7 +1700,7 @@ export class TestChimpReporter implements Reporter {
         );
       }
     } catch (error) {
-      console.error('[TestChimp] ✗ Failed to upload screenshot attachment:', error);
+      console.error('[TestChimp] ✗ Failed to upload screenshot attachment:', describeRequestError(error));
     }
   }
 
@@ -1793,7 +1794,7 @@ export class TestChimpReporter implements Reporter {
       return uploadResp.gcpPath;
     } catch (error) {
       // Non-blocking by design: test execution should still be reported.
-      console.error('[TestChimp] Trace upload failed (continuing without trace):', error);
+      console.error('[TestChimp] Trace upload failed (continuing without trace):', describeRequestError(error));
       return undefined;
     }
   }
@@ -1849,7 +1850,7 @@ export class TestChimpReporter implements Reporter {
       return uploadResp.gcpPath;
     } catch (error) {
       // Non-blocking by design: test execution should still be reported.
-      console.error('[TestChimp] Video upload failed (continuing without video):', error);
+      console.error('[TestChimp] Video upload failed (continuing without video):', describeRequestError(error));
       return undefined;
     }
   }

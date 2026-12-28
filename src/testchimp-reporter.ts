@@ -625,10 +625,11 @@ export class TestChimpReporter implements Reporter {
 
   /**
    * US-185: read the buffered API operation interactions attached by the `page` fixture
-   * (see runtime.ts `extendWebTrueCoveragePage`) and forward them for ingest, filling in
-   * whatever test/execution identity is available at the call site. Best-effort — never
-   * throws, and no-ops when the attachment is absent (e.g. TESTCHIMP_ENABLE_API_CAPTURE unset,
-   * no page fixture used, or no matching traffic observed).
+   * (see runtime.ts `extendWebTrueCoveragePage`) and by the API client recorder
+   * (see api-coverage/request-fixture.ts), merge them in time order and forward them in one
+   * ingest call, filling in whatever test/execution identity is available at the call site.
+   * Best-effort: never throws, skips an unreadable attachment, and no-ops when no attachment is
+   * present (e.g. TESTCHIMP_ENABLE_API_CAPTURE unset or no matching traffic observed).
    */
   private async ingestApiCoverageIfPresent(
     test: TestCase,
@@ -636,16 +637,28 @@ export class TestChimpReporter implements Reporter {
     ids: { testId?: string; executionId?: string }
   ): Promise<void> {
     if (!this.apiClient) return;
-    const attachment = result.attachments.find((a) => a.name === API_COVERAGE_ATTACHMENT_NAME);
-    if (!attachment) return;
+    const attachments = result.attachments.filter((a) => a.name === API_COVERAGE_ATTACHMENT_NAME);
+    if (attachments.length === 0) return;
     try {
-      let raw: Buffer | string | undefined = attachment.body;
-      if (!raw && attachment.path) {
-        raw = fs.readFileSync(attachment.path);
+      const interactions: ApiOperationInteraction[] = [];
+      for (const attachment of attachments) {
+        try {
+          let raw: Buffer | string | undefined = attachment.body;
+          if (!raw && attachment.path) {
+            raw = fs.readFileSync(attachment.path);
+          }
+          if (!raw) continue;
+          for (const interaction of parseApiCoverageAttachment(raw)) {
+            if (interaction && typeof interaction === 'object') interactions.push(interaction);
+          }
+        } catch (err) {
+          console.error('[TestChimp] Failed to read an API coverage attachment (non-fatal):', err);
+        }
       }
-      if (!raw) return;
-      const interactions = parseApiCoverageAttachment(raw);
       if (interactions.length === 0) return;
+      if (attachments.length > 1) {
+        interactions.sort((a, b) => (a.startedAtMillis ?? 0) - (b.startedAtMillis ?? 0));
+      }
 
       const enriched: ApiOperationInteraction[] = interactions.map((interaction) => ({
         ...interaction,

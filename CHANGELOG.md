@@ -7,9 +7,10 @@ Browser code coverage now includes pages that were missed. Your numbers may rise
 - Pages the test opens itself are recorded: `browser.newPage()`, `browser.newContext()`, an overridden `page` fixture, `beforeAll` pages, `launchPersistentContext` and `chromium.launch()`, popups, and the first load of a second tab.
 - Opening a popup no longer loses what the test ran before it.
 - Calling `installTestChimp` twice, also from two copies of the package, no longer loses browser coverage.
-- Recording gives way to your test. A page that cannot answer (open dialog, navigation in flight, crash, busy script) is not waited for, and its coverage is partly missing; one line in the log says so. This applies to the pages added in this version; the `page` fixture waits as long as it did before.
-- A test that uses the Debugger, DOMDebugger or Profiler through its own CDP session, or `page.coverage`, is left alone: TestChimp stops recording those pages, so your own data is complete.
-- A `debugger` statement in the app no longer hangs a test while code coverage is on.
+- The `page` fixture's page, and the tabs and popups of its context, are recorded with the same waits as before.
+- Pages added in this version are best effort: a test waits at most 500 ms for all of them together. A test that opens many of them, or slow ones, records only part; one line per test says so.
+- A test that uses the Debugger, DOMDebugger or Profiler through its own CDP session, or `page.coverage`, keeps its own data complete: TestChimp stops recording the pages added in this version. The `page` fixture's page and its tabs are recorded as before.
+- A `debugger` statement in the app no longer hangs a test while code coverage is on, unless the test debugs that page itself.
 - Report steps and errors for `page.goto`, `reload`, `goBack` and `goForward` point at your test again, not at a file inside this package. A second or later navigation on a page that you await only later can still lose its location.
 - `markScreenState` uses the `test` object you installed on, so it no longer fails when the current folder holds another copy of Playwright.
 - A browser component that maps no functions is named in the log, with a hint about source maps.

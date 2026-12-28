@@ -1,31 +1,40 @@
-// A recorder that is slow to start on a healthy page must not leave later, healthy reads without time.
+// One budget per test for waiting on added pages: answered or not, and never given back.
 const { it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { tracking, startTest, attached } = require('../dist/page-tracking.js');
+const { tracking, startTest, attached, withinBudget } = require('../dist/page-tracking.js');
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-it('gives back the time once a slow recorder has started', async () => {
+it('does not give time back to the budget', async () => {
   const cdp = { send: async () => ({}), on() {}, off() {}, detach: async () => {} };
-  const context = {
-    browser: () => null,
-    newCDPSession: () => delay(600).then(() => cdp),
-  };
+  const context = { browser: () => null, newCDPSession: () => delay(700).then(() => cdp) };
   const page = { context: () => context, mainFrame: () => null, on() {}, isClosed: () => false };
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-patience-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-budget-'));
   tracking().batchDir = dir;
   startTest();
   try {
     await attached(page);
-    assert.equal(tracking().lostMs, 400);
+    const spent = tracking().spentMs;
+    assert.ok(spent >= 490, `${spent}`);
     await delay(400);
-    assert.equal(tracking().lostMs, 0);
+    assert.equal(tracking().spentMs, spent);
+    const since = Date.now();
+    assert.equal(await withinBudget(delay(200)), false);
+    assert.ok(Date.now() - since < 100);
   } finally {
     tracking().batchDir = undefined;
     tracking().pages.clear();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+it('counts answered waits, and overlapping waits once', async () => {
+  startTest();
+  await Promise.all([withinBudget(delay(100)), withinBudget(delay(100))]);
+  await withinBudget(delay(100));
+  const spent = tracking().spentMs;
+  assert.ok(spent >= 195 && spent < 290, `${spent}`);
 });

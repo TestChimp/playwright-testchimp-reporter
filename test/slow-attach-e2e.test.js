@@ -25,4 +25,11 @@ describe('attaching takes a second and a half', { skip }, () => {
     assert.deepEqual(t.functions, []);
     assert.match(run.output, /\[TestChimp\] code coverage: .* missing\./);
   });
+
+  it('spends one budget on extra pages, however many', async () => {
+    const slow = await runner.run('slow-attach', { TC_SLOW_ATTACH_MS: '600' });
+    const t = slow.tests.get('eight extra pages in turn');
+    assert.equal(t.status, 'passed', t.error);
+    assert.ok(t.duration < 2000, `${t.duration} ms`);
+  });
 });

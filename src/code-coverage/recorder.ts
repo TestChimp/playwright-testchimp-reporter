@@ -99,8 +99,8 @@ export class PageCoverageRecorder {
   private polling: ReturnType<typeof setInterval> | undefined;
   private inFlight: Promise<void> = Promise.resolve();
   private started = false;
-  /** When the page last answered; a page that is still answering is slow, not stuck. */
-  answeredAt = 0;
+  /** Set when the test debugs this page itself: every pause is then the test's to resume, as without us. */
+  leavePauses = false;
   /** Whether the current document has scripts whose counts would be lost with it. */
   private scripts = false;
   private readonly fetching = new Map<string, Promise<string | undefined>>();
@@ -135,9 +135,7 @@ export class PageCoverageRecorder {
   }
 
   private send(method: string, params?: Record<string, unknown>): Promise<any> {
-    return this.cdp.send(method, params).finally(() => {
-      this.answeredAt = Date.now();
-    });
+    return this.cdp.send(method, params);
   }
 
   /** `beforeCounting` runs once this page's scripts are known, before its counters are reset. */
@@ -289,7 +287,7 @@ export class PageCoverageRecorder {
    */
   private async resumeDebuggerStatement(event: any): Promise<void> {
     try {
-      if (!this.started || event?.hitBreakpoints?.length) return;
+      if (!this.started || this.leavePauses || event?.hitBreakpoints?.length) return;
       const at = event?.callFrames?.[0]?.location;
       const from = this.parsedAt.get(at?.scriptId);
       if (!at || !from) return;

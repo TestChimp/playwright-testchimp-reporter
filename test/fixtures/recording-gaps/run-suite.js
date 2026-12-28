@@ -33,6 +33,8 @@ if (q.get('api')) fetch('/api/' + q.get('api'));`;
   async function start() {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-gaps-'));
     server = http.createServer((req, res) => {
+      // A path given as null is never answered.
+      if (pages[req.url] === null) return undefined;
       const page = pages[req.url] || (req.url === '/app.js' ? ['text/javascript', app] : undefined);
       if (page) {
         res.writeHead(200, { 'content-type': page[0] });

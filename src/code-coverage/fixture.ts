@@ -21,7 +21,9 @@ import {
   bounded,
   startTest,
   takeAtTestEnd,
+  takeForFixturePage,
   tracking,
+  withinBudget,
   attachedFixturePage,
   expectFixturePage,
   watchBrowser,
@@ -70,26 +72,34 @@ async function finishTest(testInfo: any): Promise<void> {
   const merged: RecorderResult = { seen: [], hits: [] };
   let metaBuildSha: string | undefined = testInfo[META_BY_TEST];
   let recorded = false;
+  // Scripts seen on what was recorded before pages were added: their source maps are waited for as before.
+  const before = new Set<string>();
   await Promise.all(
     [...state.pages.values()].map(async (entry) => {
       const sha = await takeAtTestEnd(entry, !metaBuildSha);
       metaBuildSha ??= sha;
       if (entry.recorder) {
         recorded = true;
-        mergeResults(merged, entry.recorder.collect());
+        const taken = entry.recorder.collect();
+        if (entry.page.context() === state.fixtureContext) taken.seen.forEach((hash) => before.add(hash));
+        mergeResults(merged, taken);
       }
       if (entry.closed) state.pages.delete(entry.page);
     }),
   );
   if (!batchDir || !recorded) return;
   // The app may be gone by the time the reporter converts the data: keep each script's source map now.
-  const mapJobs: Promise<unknown>[] = [];
+  const awaited: Promise<unknown>[] = [];
+  const added: Promise<unknown>[] = [];
+  const urls = new Map(merged.hits.map((h) => [h.sourceHash, h.url]));
   for (const hash of merged.seen) {
     const src = readScript(batchDir, hash);
-    const url = merged.hits.find((h) => h.sourceHash === hash)?.url;
-    if (src && url && /^https?:/i.test(url)) mapJobs.push(cacheSourceMap(batchDir, url, src));
+    const url = urls.get(hash);
+    if (src && url && /^https?:/i.test(url)) (before.has(hash) ? awaited : added).push(cacheSourceMap(batchDir, url, src));
   }
-  await bounded(Promise.all(mapJobs), 6000);
+  await bounded(Promise.all(awaited), 6000);
+  // Scripts only added pages ran: within the budget; the fetch carries on in the background.
+  if (added.length) await withinBudget(Promise.all(added));
   const raw: RawClientTest = {
     ref: `${testInfo.testId}_attempt_${testInfo.retry}` + (testInfo.repeatEachIndex ? `_r${testInfo.repeatEachIndex}` : ''),
     testId: testInfo.testId,
@@ -181,7 +191,6 @@ export function extendWebCodeCoverage(test: any): any {
         const browser = page.context().browser?.();
         if (browser) watchBrowser(browser);
         await attachedFixturePage(page);
-        await watchContext(page.context());
       } catch (e) {
         // eslint-disable-next-line no-console
         console.warn(`[TestChimp] code coverage could not attach to a page: ${(e as Error).message}`);
@@ -189,11 +198,7 @@ export function extendWebCodeCoverage(test: any): any {
       try {
         await use(page);
       } finally {
-        const entry = tracking().pages.get(page);
-        if (entry) {
-          testInfo[META_BY_TEST] = await takeAtTestEnd(entry, true);
-          entry.done = true;
-        }
+        testInfo[META_BY_TEST] = await takeForFixturePage(page);
       }
     },
   });

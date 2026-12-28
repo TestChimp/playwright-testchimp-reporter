@@ -58,7 +58,7 @@ describe('recording gives way to the test', { skip }, () => {
     });
   }
 
-  it('says in one line per page that coverage is missing', () => {
+  it('says in one line per test that coverage is missing', () => {
     assert.match(run.output, /\[TestChimp\] code coverage: .* missing\./);
   });
 

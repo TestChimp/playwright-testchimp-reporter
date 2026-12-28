@@ -10,6 +10,7 @@ import {
   CompleteBatchInvocationResponse,
 } from './types';
 import { getEnvVar } from './utils';
+import { describeRequestError } from './request-error';
 import type { ApiOperationInteraction } from './api-coverage/capture';
 import type { FlagEvaluationRecord } from './feature-flags/capture';
 
@@ -291,7 +292,7 @@ export class TestChimpApiClient {
         }
         console.error(`[TestChimp] ingest_api_operation_interactions error (${status}): ${message}`);
       } else {
-        console.error('[TestChimp] ingest_api_operation_interactions failed:', error);
+        console.error('[TestChimp] ingest_api_operation_interactions failed:', describeRequestError(error));
       }
     }
   }
@@ -334,7 +335,7 @@ export class TestChimpApiClient {
           `[TestChimp] ingest_feature_flag_evaluations skipped (${status ?? 'error'}): ${message}. Tests continue.`
         );
       } else {
-        console.warn('[TestChimp] ingest_feature_flag_evaluations failed. Tests continue.', error);
+        console.warn('[TestChimp] ingest_feature_flag_evaluations failed. Tests continue.', describeRequestError(error));
       }
     }
   }

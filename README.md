@@ -112,7 +112,7 @@ Set these so the reporter can talk to TestChimp (env vars override programmatic 
 | `TESTCHIMP_COVERAGE_INCREMENTAL` | No | Browser coverage is converted after each test while the suite runs, so the end of the run only uploads. `0`/`false` converts everything at the end instead. |
 | `TESTCHIMP_API_COVERAGE_URL_REGEX` | No | Optional client-side URL allow-list regex (full URL). |
 | `TESTCHIMP_API_COVERAGE_BODY_TIMEOUT_MS` | No | Per-response body read timeout in ms (default **1500**). |
-| `TESTCHIMP_API_COVERAGE_DRAIN_TIMEOUT_MS` | No | Page teardown drain timeout in ms (default **5000**). |
+| `TESTCHIMP_API_COVERAGE_DRAIN_TIMEOUT_MS` | No | Test teardown drain timeout in ms (default **5000**). |
 | `TESTCHIMP_RUM_AUTOMATION_SET_PREFIX` | No | Override set-URL prefix (default `testchimp-rum://truecoverage/v1/set?p=` + base64url JSON). |
 | `TESTCHIMP_RUM_AUTOMATION_CLEAR_URL` | No | Override clear URL (default `testchimp-rum://truecoverage/v1/clear`). |
 | `TESTCHIMP_RUM_AUTOMATION_CLEAR_BETWEEN_TESTS` | No | When `1`/`true`/`yes`, each test’s **`device`** fixture sends `/v1/clear` before `SET` (legacy). **Default off** so CI stays set until overwritten, avoiding null `ci_test_info` on RUM during the clear→set window. |
@@ -124,7 +124,19 @@ If `TESTCHIMP_API_KEY` is missing, the reporter logs a warning and disables repo
 
 ### API operation capture (Operations coverage)
 
-**Off by default.** Set **`TESTCHIMP_ENABLE_API_CAPTURE=1`** to enable both HTTP interaction capture (via the web `page` fixture from `installTestChimp`) and reporter ingest of those interactions. One flag controls both; leave it unset so the plugin never attaches network listeners or reads response bodies.
+**Off by default.** Set **`TESTCHIMP_ENABLE_API_CAPTURE=1`** to enable both HTTP interaction capture (through the web `installTestChimp` fixtures) and reporter ingest of those interactions. One flag controls both; leave it unset so the plugin never attaches network listeners or reads response bodies.
+
+Captured calls:
+- `fetch` and XHR requests the browser page makes.
+- The `request` fixture, in tests, fixtures and `beforeEach`/`afterEach`.
+- `page.request` and `context.request`.
+- Contexts the test creates with `playwright.request.newContext()` or the imported `request.newContext()`.
+
+Not captured:
+- Calls in `beforeAll` and `afterAll`, which belong to no single test.
+- Other HTTP clients, such as axios, Node `fetch` and supertest.
+
+Calls made for test setup inside a test or `beforeEach` count too. Use `TESTCHIMP_API_COVERAGE_URL_REGEX` to narrow which calls are captured.
 
 ```bash
 export TESTCHIMP_API_KEY=your-api-key

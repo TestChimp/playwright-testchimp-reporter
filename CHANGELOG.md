@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0
+
+- API operation capture now includes calls made through Playwright's API client: the `request` fixture (in tests, fixtures and `beforeEach`/`afterEach`), `page.request`, `context.request`, and contexts created with `request.newContext()`. Before, only calls from the browser page were counted. Your API coverage may rise after upgrading without any new tests.
+- With capture on, the request and response bodies of these calls are uploaded too, including sign-in and setup calls. To avoid that, narrow capture with `TESTCHIMP_API_COVERAGE_URL_REGEX`, or turn on "Disable payload tracking in tests" in your project's API settings so bodies are not stored.
+- The reporter sends every API coverage attachment of a test. Before, it sent only the first.
+
 ## 1.2.1
 
 - Server code coverage is kept when the checked-out commit moves during the run, for example when another commit lands on the branch. The reporter compares the two commits under the component's source roots, leaves out only the files that changed, and attributes the rest to the commit the server was running. Before, the whole collector was reported as `CODE_COLLECTOR_INVALID_SHA`. A collector whose `buildSha` comes from `env` or `url` must still report the same build at the start and the end.

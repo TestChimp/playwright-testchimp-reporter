@@ -30,6 +30,7 @@ import {
   drainApiCoverageInteractions,
   isApiCoverageEnabled,
 } from './api-coverage/capture';
+import { extendWebApiRequestCapture } from './api-coverage/request-fixture';
 import {
   attachFlagCapture,
   attachFlagCapturePage,
@@ -346,6 +347,7 @@ export function installTrueCoverage(test: any, options: InstallTestChimpOptions 
   }
   if (uiFixture === 'page') {
     chain = extendWebTrueCoveragePage(chain);
+    chain = extendWebApiRequestCapture(chain);
     chain = extendWebFlagCapture(chain);
     chain = extendWebTraceTagging(chain);
     chain = extendWebCodeCoverage(chain);

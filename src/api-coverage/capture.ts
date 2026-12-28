@@ -139,7 +139,7 @@ export function buildApiCoverageUrlRegex(): RegExp | null {
   }
 }
 
-const PAYLOAD_MAX = 65536;
+export const PAYLOAD_MAX = 65536;
 const BUFFER_KEY = '__testchimpApiCoverageBuffers';
 const PENDING_KEY = '__testchimpApiCoveragePending';
 const ROUTING_INSTRUMENTED = Symbol('testchimpApiCoverageRoutingInstrumented');
@@ -178,7 +178,7 @@ function getPending(page: Page): Set<Promise<void>> {
   return p[PENDING_KEY]!;
 }
 
-function stripPath(url: string): string {
+export function stripPath(url: string): string {
   try {
     const u = new URL(url);
     return u.pathname || '/';
@@ -188,7 +188,7 @@ function stripPath(url: string): string {
   }
 }
 
-function parseQueryParams(url: string): Record<string, string> | undefined {
+export function parseQueryParams(url: string): Record<string, string> | undefined {
   try {
     const u = new URL(url);
     if (![...u.searchParams.keys()].length) return undefined;
@@ -215,7 +215,7 @@ function truncate(s: string | null | undefined): string | undefined {
 }
 
 /** Binary / multipart / streaming content types — never call response.text(). */
-function isSkippableContentType(ct: string | undefined): boolean {
+export function isSkippableContentType(ct: string | undefined): boolean {
   if (!ct) return false;
   const c = ct.toLowerCase();
   return (
@@ -255,7 +255,7 @@ function isXmlContentType(ct: string | undefined): boolean {
   return c.includes('application/xml') || c.includes('text/xml') || c.includes('+xml');
 }
 
-function textToApiPayload(contentType: string | undefined, text: string | null | undefined): ApiPayload | undefined {
+export function textToApiPayload(contentType: string | undefined, text: string | null | undefined): ApiPayload | undefined {
   if (!text) return undefined;
   if (isSkippableContentType(contentType)) {
     return { kind: ApiPayloadKind.OMITTED, contentType };
@@ -313,7 +313,7 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   }
 }
 
-async function bodyToApiPayload(
+export async function bodyToApiPayload(
   contentType: string | undefined,
   getText: () => Promise<string>,
   timeoutMs: number

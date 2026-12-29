@@ -19,7 +19,7 @@ const SECRET_PAIRS = new Set([
 /** unless its last word is one of these: such a name is about a secret and does not hold one. */
 const DESCRIBING = new Set([
   'policy', 'rules', 'length', 'strength', 'hint', 'type', 'count', 'changed', 'at', 'expires', 'expiry', 'ttl',
-  'lifetime', 'required', 'enabled', 'reset', 'consent', 'format', 'kind', 'url', 'endpoint',
+  'lifetime', 'required', 'enabled', 'reset', 'consent', 'format', 'kind',
 ]);
 
 /** Splits at camelCase, and at anything that is not a letter (`_`, `-`, `.`, spaces, digits). */

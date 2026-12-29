@@ -106,6 +106,7 @@ const MASKED = [
   'tokenValue', 'tokenString', 'secretValue', 'secretName', 'apiKeyValue', 'apikeyValue', 'cookieHeader',
   'otpCode', 'pinNumber', 'cvvNumber', 'cvcCode', 'authorizationHeader', 'credentialJson', 'signatureValue',
   'jwtIssuer', 'privateKeyPem', 'accessKeyId', 'secretKeyBase', 'sessionIdValue', 'cardNumberLast4',
+  'passwordResetUrl', 'tokenUrl', 'token_endpoint', 'secretEndpoint',
 ];
 const KEPT = [
   'tokenType', 'tokenCount', 'passwordless', 'passwordPolicy', 'pinned', 'secretary', 'keyboard', 'monkey',
@@ -117,8 +118,8 @@ const KEPT = [
   // A describing last word: it is about a secret and does not hold one.
   'tokenPolicy', 'tokenRules', 'tokenLength', 'tokenStrength', 'tokenHint', 'tokenChanged', 'tokenIssuedAt',
   'tokenExpiresAt', 'tokenExpires', 'tokenExpiry', 'tokenTtl', 'tokenLifetime', 'otpRequired',
-  'secretRotationEnabled', 'tokenReset', 'tokenFormat', 'tokenKind', 'tokenUrl', 'token_endpoint', 'apiKeyType',
-  'signatureRequired', 'passwordResetUrl',
+  'secretRotationEnabled', 'tokenReset', 'tokenFormat', 'tokenKind', 'apiKeyType',
+  'signatureRequired',
 ];
 
 describe('matching names by their words', () => {

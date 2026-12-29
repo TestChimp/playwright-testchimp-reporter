@@ -154,7 +154,7 @@ Secrets are masked in your own test process, before anything is attached or uplo
   - any word is `password`, `passwd`, `pwd`, `passcode`, `passphrase`, `secret`, `token`, `otp`, `pin`, `cvv`, `cvc`, `cookie`, `authorization`, `credential`, `credentials`, `signature` or `jwt` (also written as one word: `apikey`, `sessionid`, `setcookie`, `accesstoken`, `refreshtoken`, `idtoken`, `authtoken`, `clientsecret`, `privatekey`, `cardnumber`): `newPassword`, `tokenValue`, `cookieHeader`;
   - or two words in a row are `api key`, `private key`, `access key`, `secret key`, `session id`, `card number` or `client secret`: `x-api-key`, `apiKeyValue`;
   - or the whole name is `sid`;
-  - unless the last word only describes it: `policy`, `rules`, `length`, `strength`, `hint`, `type`, `count`, `changed`, `at`, `expires`, `expiry`, `ttl`, `lifetime`, `required`, `enabled`, `reset`, `consent`, `format`, `kind`, `url` or `endpoint`. So a value under a name such as `passwordResetUrl` is not masked by name; add it with `TESTCHIMP_API_COVERAGE_MASK_FIELDS=passwordResetUrl` if it holds a secret.
+  - unless the last word only describes it: `policy`, `rules`, `length`, `strength`, `hint`, `type`, `count`, `changed`, `at`, `expires`, `expiry`, `ttl`, `lifetime`, `required`, `enabled`, `reset`, `consent`, `format` or `kind`. A link often carries a token, so `passwordResetUrl` and `tokenUrl` are masked.
   - In `user[password]` or `password[confirmation]` each bracketed part is read as a level of nesting.
 - **By value**, under any name: a JWT, or a value starting with `Bearer `.
 - **Kept**: `tokenType`, `tokenExpiresAt`, `passwordPolicy`, `secretRotationEnabled`, `cookieConsent`, `passwordless`, `pinned`, `secretary`, `keyboard`, `monkey`.

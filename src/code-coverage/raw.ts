@@ -16,6 +16,8 @@ export interface V8FunctionCoverage {
   functionName?: string;
   isBlockCoverage?: boolean;
   ranges: { startOffset: number; endOffset: number; count: number }[];
+  /** Set by the recorder when one take showed the whole function ran. See {@link ranWhole}. */
+  ranWhole?: boolean;
 }
 
 export interface RawScript {
@@ -325,7 +327,25 @@ function overlayHits(into: V8FunctionCoverage[], hits: V8FunctionCoverage[]): vo
       if (hit) hit.count = Math.max(hit.count, r.count);
       else existing.ranges.push({ ...r });
     }
+    if (h.ranWhole) dropUnrunRanges(existing);
   }
+}
+
+/**
+ * Whether one take, as V8 sent it, shows the whole function ran: it has block data and no range without a count.
+ * A list merged from several takes cannot show this, nor can a take without block data (a page attached late),
+ * which only says the function was called.
+ */
+export function ranWhole(take: V8FunctionCoverage): boolean {
+  return take.isBlockCoverage === true && take.ranges.length > 0 && take.ranges.every((r) => r.count > 0);
+}
+
+/**
+ * For a function that ran whole. V8 sends a sub-range only where the count differs from the range around it, so
+ * such a run sends nothing that would replace an earlier sub-range with no count: those are removed here.
+ */
+export function dropUnrunRanges(f: V8FunctionCoverage): void {
+  f.ranges = f.ranges.filter((r) => r.count > 0);
 }
 
 export function readScript(batchDir: string, hash: string): string | undefined {

@@ -30,7 +30,19 @@ export type TestCapture = {
   waitedMs: number;
 };
 
-type State = { byTest: WeakMap<object, TestCapture>; testInfo?: () => any };
+type State = {
+  byTest: WeakMap<object, TestCapture>;
+  testInfo?: () => any;
+  /** Playwright does not keep what we read where we expect it: nothing is recorded from added pages. */
+  unsupported?: boolean;
+};
+
+/** What Playwright calls the hook or test that is running. A name not listed here counts as not understood. */
+const RUNNABLE_TYPES = new Set([
+  'test', 'beforeAll', 'afterAll', 'beforeEach', 'afterEach', 'slow', 'skip', 'fail', 'fixme', 'teardown',
+]);
+
+type Running = { type: string; fixture?: 'test' | 'worker' };
 
 const STATE = Symbol.for('testchimp.addedPageCapture');
 /** On a context: the capture of the test that owns it, or null. */
@@ -66,32 +78,79 @@ export function currentCapture(): TestCapture | undefined {
 }
 
 /**
- * Whether what runs now is a `beforeAll`, `afterAll` or worker fixture. Playwright has no public way to ask, so
- * this reads what it keeps for timeout messages; newer versions give worker fixtures their own time slot, older
- * ones keep the fixture registrations with the test.
+ * What runs now: the hook or test, and the scope of the fixture being set up. Playwright has no public way to ask,
+ * so this reads what it keeps for timeout messages; newer versions give worker fixtures their own time slot, older
+ * ones keep the fixture registrations with the test. Returns why, as text, when that is not there as expected.
  */
-function inSharedSetup(testInfo: any): boolean {
+function running(testInfo: any): Running | string {
   const manager = testInfo?._timeoutManager;
-  const running = manager?._running?.runnable;
-  const type = (running ?? manager?._runnable)?.type;
-  if (type === 'beforeAll' || type === 'afterAll') return true;
-  const fixture = running?.fixture ?? manager?._fixture;
-  if (!fixture) return false;
-  const registrations: Map<string, any> | undefined = testInfo?._test?._pool?.registrations;
+  if (!manager || typeof manager !== 'object') return 'testInfo._timeoutManager is missing';
+  const newer = '_running' in manager;
+  if (!newer && !('_fixture' in manager)) return 'the running fixture is not where it is expected';
+  const runnable = newer ? manager._running?.runnable : manager._runnable;
+  const type: unknown = runnable?.type;
+  if (typeof type !== 'string' || !RUNNABLE_TYPES.has(type)) return 'the running hook or test is not described as expected';
+  const fixture = newer ? runnable.fixture : manager._fixture;
+  if (!fixture) return { type };
+  if (typeof fixture.title !== 'string') return 'the running fixture is not described as expected';
+  const registrations = testInfo._test?._pool?.registrations;
   const registration =
-    registrations?.get(fixture.title) ?? [...(registrations?.values() ?? [])].find((r) => r.customTitle === fixture.title);
-  return registration ? registration.scope === 'worker' : !!fixture.slot;
+    registrations?.get?.(fixture.title) ??
+    [...(registrations?.values?.() ?? [])].find((r: any) => r.customTitle === fixture.title);
+  if (registration) {
+    const { scope } = registration;
+    return scope === 'test' || scope === 'worker' ? { type, fixture: scope } : 'the scope of a fixture cannot be read';
+  }
+  // Older versions give worker fixtures no time slot of their own.
+  if (!newer) return 'the scope of a fixture cannot be read';
+  return { type, fixture: fixture.slot ? 'worker' : 'test' };
+}
+
+/** Falls back to what 1.3.2 captured, and says so once in this worker. */
+function giveUp(why: string): void {
+  if (state().unsupported) return;
+  state().unsupported = true;
+  // eslint-disable-next-line no-console
+  console.warn(
+    `[TestChimp] API capture: ${why} in this Playwright version, so only the page and request fixtures are captured, not other pages the test opens.`,
+  );
+}
+
+/**
+ * Called while our own worker fixture is being set up: what is read from Playwright must show a worker fixture,
+ * or it cannot be trusted to keep other worker fixtures out.
+ */
+export function checkWorkerFixtureShows(): void {
+  try {
+    const seen = running(currentTestInfo());
+    if (typeof seen === 'string') giveUp(seen);
+    else if (seen.fixture !== 'worker') giveUp('a worker fixture cannot be told from a test fixture');
+  } catch {
+    giveUp('the running fixture cannot be read');
+  }
+}
+
+/** Whether what runs now is a `beforeAll`, `afterAll` or worker fixture, or may be one. */
+function inSharedSetup(testInfo: any): boolean {
+  const seen = running(testInfo);
+  if (typeof seen === 'string') {
+    giveUp(seen);
+    return true;
+  }
+  return seen.type === 'beforeAll' || seen.type === 'afterAll' || seen.fixture === 'worker';
 }
 
 function ownerOf(context: any): TestCapture | null | undefined {
+  if (state().unsupported) return null;
   if (context[OWNER] !== undefined) return context[OWNER];
   if (!state().testInfo) return undefined;
   const info = currentTestInfo();
   const owner =
     info && !inSharedSetup(info) && !isMobilePlatform(platformFromTestInfo(info)) ? captureFor(info) : null;
-  Object.defineProperty(context, OWNER, { configurable: true, value: owner });
-  if (owner) listen(context, owner);
-  return owner;
+  const trusted = state().unsupported ? null : owner;
+  Object.defineProperty(context, OWNER, { configurable: true, value: trusted });
+  if (trusted) listen(context, trusted);
+  return trusted;
 }
 
 function pageOf(request: any): any {
@@ -114,7 +173,7 @@ function listen(context: any, owner: TestCapture): void {
   context.on('request', (request: any) => starts.set(request, Date.now()));
   context.on('response', (response: any) => {
     try {
-      if (owner.done) return;
+      if (owner.done || state().unsupported) return;
       const request = response.request();
       // A page does not report its service worker's requests, so neither do we.
       if (request.serviceWorker?.()) return;

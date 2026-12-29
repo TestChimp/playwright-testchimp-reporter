@@ -138,6 +138,8 @@ Not captured:
 - Calls in `beforeAll` and `afterAll`, which belong to no single test.
 - Pages and contexts created in `beforeAll`, `afterAll` or a worker fixture, also when a test uses them, and a context kept from an earlier test. A context belongs to the test that created it.
 - On newer Playwright versions, contexts created in a fixture that sets its own `timeout`: such a fixture cannot be told from a worker fixture there.
+
+Telling a test's pages from those of worker fixtures and `beforeAll` relies on Playwright internals. If a Playwright version keeps them differently, no page the test opens is captured (only the `page` and `request` fixtures, as before 1.4.0), and one line per worker says why.
 - Other HTTP clients, such as axios, Node `fetch` and supertest.
 
 Calls made for test setup inside a test or `beforeEach` count too. Third-party hosts (identity providers, payment pages, analytics) are included unless `TESTCHIMP_API_COVERAGE_URL_REGEX` narrows which calls are captured.

@@ -1,4 +1,4 @@
-import { captureFor, setTestInfoSource, type TestCapture } from './added-pages';
+import { captureFor, checkWorkerFixtureShows, setTestInfoSource, type TestCapture } from './added-pages';
 import { API_COVERAGE_ATTACHMENT_NAME, isApiCoverageEnabled, toApiCoverageAttachmentBody } from './capture';
 import { captureWait, resetBudget, watchBrowserType } from '../page-tracking';
 
@@ -21,6 +21,7 @@ export function extendWebAddedPageCapture(test: any): any {
       async ({ playwright }: { playwright: any }, use: any) => {
         try {
           setTestInfoSource(() => test.info());
+          checkWorkerFixtureShows();
           // Every browser type shares one class, so this covers Firefox and WebKit too.
           watchBrowserType(playwright.chromium);
         } catch (err) {

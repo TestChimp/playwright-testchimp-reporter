@@ -212,4 +212,37 @@ describe('capture from pages the test opens, other setups', { skip, timeout: 180
     );
     assert.deepEqual(calls(tests.get('second use of the beforeAll page')), ['POST /api/own']);
   });
+
+  // Stands for a Playwright version that keeps these things elsewhere: a copy of the package that looks for them
+  // under other names.
+  for (const [what, from] of [
+    ['is missing', /_timeoutManager/g],
+    ['has another shape', /\.fixture\b/g],
+  ]) {
+    it(`captures only what 1.3.2 did, and says why once, when what it reads in Playwright ${what}`, async () => {
+      const copy = path.join(dir, `changed-${runs}`);
+      fs.cpSync(path.join(__dirname, '..', 'dist'), path.join(copy, 'dist'), { recursive: true });
+      fs.symlinkSync(path.join(__dirname, '..', 'node_modules'), path.join(copy, 'node_modules'));
+      const file = path.join(copy, 'dist', 'api-coverage', 'added-pages.js');
+      const source = fs.readFileSync(file, 'utf8');
+      assert.match(source, from);
+      // Older Playwright keeps the fixture in `_fixture`, newer in `.fixture`.
+      fs.writeFileSync(file, source.replace(from, '$&Gone').replace(/\b_fixture\b/g, '_fixtureGone'));
+
+      const result = await run({ TC_RUNTIME: path.join(copy, 'dist', 'runtime') });
+      const tests = passed(result);
+      assert.deepEqual(calls(tests.get('nothing twice')), [
+        'GET /api/from-added-client',
+        'GET /api/from-client',
+        'POST /api/default',
+      ]);
+      assert.deepEqual(calls(tests.get('a popup of the page fixture')), ['POST /api/main']);
+      for (const title of ['a worker fixture', 'a context the test creates, closed right after', 'second use of the beforeAll page']) {
+        assert.deepEqual(calls(tests.get(title)), [], title);
+      }
+      const lines = result.output.split('\n').filter((l) => l.includes('[TestChimp] API capture'));
+      assert.equal(lines.length, 1, result.output);
+      assert.match(lines[0], /only the page and request fixtures are captured/);
+    });
+  }
 });

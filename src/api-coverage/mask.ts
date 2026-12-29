@@ -1,6 +1,8 @@
 /**
  * Masks secrets in captured calls before anything is attached or uploaded. Names, their places and their JSON
  * types stay, so schema coverage does not change. Always on; nothing here logs a value.
+ *
+ * This runs in the test's own process: everything must stay linear in the size of the body.
  */
 
 const MASK = '***';
@@ -26,7 +28,7 @@ const DESCRIBING = new Set([
 function wordsOf(name: string): string[] {
   return name
     .replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2')
-    .replace(/(\p{Lu}+)(\p{Lu}\p{Ll})/gu, '$1 $2')
+    .replace(/(\p{Lu})(?=\p{Lu}\p{Ll})/gu, '$1 ')
     .toLowerCase()
     .split(/[^\p{L}]+/u)
     .filter(Boolean);
@@ -58,16 +60,28 @@ function isSecretName(name: string, extra: Set<string>): boolean {
   );
 }
 
+/** Longer values are not tested in full: one that starts like a secret is masked. */
+const VALUE_MAX = 16_384;
+
 /** A JWT (or the longer encrypted form), or a bearer credential. */
 export function isSecretValue(value: string): boolean {
+  if (value.length > VALUE_MAX) return /^\s{0,64}(bearer\s|eyJ)/i.test(value);
   return /^\s*bearer\s/i.test(value) || /^\s*eyJ[\w-]*\.[\w-]+\.[\w-]*(\.[\w-]*){0,2}\s*$/.test(value);
+}
+
+/** A JWT anywhere in a text. Each run is looked at once: one regex for the whole shape backtracks. */
+function carriesJwt(text: string): boolean {
+  return (text.match(/[\w.-]+/g) ?? []).some((run) => {
+    const parts = run.split('.');
+    return parts.some((part, i) => i + 2 < parts.length && parts[i + 1] !== '' && part.includes('eyJ'));
+  });
 }
 
 /** For text we cannot take apart: whether it names a secret, or carries a JWT or bearer credential anywhere. */
 export function mentionsSecret(text: string): boolean {
   const plain = text.replace(/\\u([0-9a-fA-F]{4})|%([0-9a-fA-F]{2})/g, (_m, u, p) => String.fromCharCode(parseInt(u ?? p, 16)));
-  if (/eyJ[\w-]*\.[\w-]+\./.test(plain) || /\bbearer\s+[\w.~+/=-]{4}/i.test(plain)) return true;
-  const extra = extraNames();
+  if (carriesJwt(plain) || /\bbearer\s+[\w.~+/=-]{4}/i.test(plain)) return true;
+  const isSecret = secretNames();
   const word = /[A-Za-z][\w-]*/g;
   let previous = '';
   let previousEnd = -2;
@@ -75,53 +89,45 @@ export function mentionsSecret(text: string): boolean {
     const current = m[0];
     // Two words with one space between them, for names like "card number".
     const pair = m.index === previousEnd + 1 && plain[previousEnd] === ' ' ? `${previous} ${current}` : undefined;
-    if (isSecretName(current, extra) || (pair && isSecretName(pair, extra))) return true;
+    if (isSecret(current) || (pair && isSecret(pair))) return true;
     previous = current;
     previousEnd = word.lastIndex;
   }
   return false;
 }
 
-/**
- * Masks JSON that is known to parse. Only the masked values are rewritten, so the rest of the text (number
- * precision, spacing, repeated keys) is as it was.
- */
-export function maskJson(text: string): string {
+/** `isSecretName`, worked out once for each name in a body. */
+function secretNames(): (name: string) => boolean {
   const extra = extraNames();
-  const stack: { object: boolean; secret: boolean; next: boolean; expectKey: boolean }[] = [];
-  const token = /"[^"\\]*(?:\\[\s\S][^"\\]*)*"|-?\d[\d.eE+-]*|[{}[\]:,]/g;
-  const parts: string[] = [];
-  let copied = 0;
-  const secretHere = (): boolean => {
-    const top = stack[stack.length - 1];
-    return !!top && (top.object ? top.next : top.secret);
+  const known = new Map<string, boolean>();
+  return (name) => {
+    let secret = known.get(name);
+    if (secret === undefined) known.set(name, (secret = isSecretName(name, extra)));
+    return secret;
   };
-  const replace = (start: number, end: number, value: string): void => {
-    parts.push(text.slice(copied, start), value);
-    copied = end;
-  };
-  for (let m = token.exec(text); m; m = token.exec(text)) {
-    const t = m[0];
-    const top = stack[stack.length - 1];
-    if (t === '{' || t === '[') {
-      const secret = secretHere();
-      stack.push({ object: t === '{', secret, next: secret, expectKey: t === '{' });
-    } else if (t === '}' || t === ']') {
-      stack.pop();
-    } else if (t === ',') {
-      if (top?.object) top.expectKey = true;
-    } else if (t[0] === '"') {
-      if (top?.object && top.expectKey) {
-        top.expectKey = false;
-        top.next = top.secret || isSecretName(JSON.parse(t), extra);
-      } else if (secretHere() || isSecretValue(JSON.parse(t))) {
-        replace(m.index, token.lastIndex, `"${MASK}"`);
-      }
-    } else if (t !== ':' && secretHere()) {
-      replace(m.index, token.lastIndex, '0');
+}
+
+/**
+ * Masks a parsed body, in place, and writes it out again. Walks with its own stack, so that nesting cannot
+ * overflow here; a body too deep to write out throws, and is left out.
+ */
+export function maskJson(parsed: unknown): string {
+  const isSecret = secretNames();
+  const root = [parsed];
+  const stack: [Record<string, unknown>, boolean][] = [[root as unknown as Record<string, unknown>, false]];
+  while (stack.length) {
+    const [node, secret] = stack.pop()!;
+    const named = !Array.isArray(node);
+    for (const key of Object.keys(node)) {
+      const under = secret || (named && isSecret(key));
+      const value = node[key];
+      if (value && typeof value === 'object') stack.push([value as Record<string, unknown>, under]);
+      else if (typeof value === 'string') {
+        if (under || isSecretValue(value)) node[key] = MASK;
+      } else if (under && typeof value === 'number') node[key] = 0;
     }
   }
-  return parts.join('') + text.slice(copied);
+  return JSON.stringify(root[0]);
 }
 
 /** One named value from a form or a query string. */

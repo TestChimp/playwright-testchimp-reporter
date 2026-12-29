@@ -70,13 +70,9 @@ describe('masking JSON bodies', () => {
     assert.deepEqual(json([FAKE_JWT]), ['***']);
   });
 
-  it('leaves the text of everything else exactly as it was', () => {
-    const text = '{ "id": 12345678901234567890, "price": 1.0, "password" : "fake\\"q", "a":1,"a":2 }';
-    assert.equal(
-      textToApiPayload(JSON_CT, text).jsonBody,
-      '{ "id": 12345678901234567890, "price": 1.0, "password" : "***", "a":1,"a":2 }',
-    );
-    assert.equal(textToApiPayload(JSON_CT, '{ "a" : 1.50 }').jsonBody, '{ "a" : 1.50 }');
+  it('writes the body out again from what it parsed', () => {
+    const text = '{ "price": 1.50, "password" : "fake\\"q", "a":1,"a":2 }';
+    assert.equal(textToApiPayload(JSON_CT, text).jsonBody, '{"price":1.5,"password":"***","a":2}');
   });
 
   it('matches bracketed and dotted names by their parts', () => {
@@ -199,14 +195,12 @@ describe('bodies that cannot be parsed, or are cut', () => {
       [JSON_CT, 'garbage Bearer fake-abcdef'],
       ['application/xml', '<a><password>fake</password></a>'],
       ['text/xml', '<a apiKey="fake"/>'],
-      [JSON_CT, JSON.stringify({ password: 'fake', big })],
-      [JSON_CT, JSON.stringify({ big, data: FAKE_JWT })],
     ]) {
       omitted(textToApiPayload(ct, text), ct);
     }
   });
 
-  it('are kept as before when they do not', () => {
+  it('are kept when they do not and are within the size limit', () => {
     assert.equal(textToApiPayload(JSON_CT, '{"tokenType":"a",').jsonBody, '{"tokenType":"a",');
     assert.equal(textToApiPayload('application/xml', '<a><pinned>1</pinned></a>').xmlBody, '<a><pinned>1</pinned></a>');
     assert.equal(textToApiPayload(JSON_CT, JSON.stringify({ big })).jsonBody.length, PAYLOAD_MAX);

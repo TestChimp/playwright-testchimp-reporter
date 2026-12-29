@@ -34,6 +34,9 @@ function startServer() {
         return res.end(pathname === '/doc' ? DOC : SIGNIN);
       }
       res.writeHead(200, { 'content-type': 'application/json' });
+      if (pathname === '/api/big-from-server') {
+        return res.end(JSON.stringify({ file: Buffer.alloc(75000).toString('base64') }));
+      }
       // Headers and part of the body, and nothing after.
       if (pathname === '/api/hang') return res.write('{"a":');
       return res.end(JSON.stringify({ path: pathname, access_token: 'fake-server-token' }));
@@ -182,6 +185,16 @@ describe('capture from pages the test opens, other setups', { skip, timeout: 180
     for (const t of result.tests.values()) assert.equal(t.status, 'passed', result.output);
     return result.tests;
   };
+
+  it('takes about as long on large bodies as with capture off', async () => {
+    const off = passed(await run({ TESTCHIMP_ENABLE_API_CAPTURE: '' }, 'big.spec.js'));
+    const on = passed(await run({}, 'big.spec.js'));
+    assert.equal(on.size, 3);
+    for (const [title, t] of on) {
+      assert.ok(t.duration < off.get(title).duration + 1000, `${title}: ${t.duration} ms, ${off.get(title).duration} ms off`);
+      assert.equal(all(t).length, 1, title);
+    }
+  });
 
   it('keeps to TESTCHIMP_API_COVERAGE_URL_REGEX', async () => {
     const tests = passed(await run({ TESTCHIMP_API_COVERAGE_URL_REGEX: '/api/(popup|launched)' }));

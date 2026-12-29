@@ -142,6 +142,8 @@ export function buildApiCoverageUrlRegex(): RegExp | null {
 }
 
 export const PAYLOAD_MAX = 65536;
+/** A larger body is left out unread: parsing and masking it would hold up the test. */
+const PARSE_MAX = 2 * 1024 * 1024;
 const BUFFER_KEY = '__testchimpApiCoverageBuffers';
 const PENDING_KEY = '__testchimpApiCoveragePending';
 // Global symbols, so two installed copies of this package wrap once and agree on what was mocked.
@@ -269,9 +271,9 @@ export function textToApiPayload(contentType: string | undefined, text: string |
   try {
     if (isFormContentType(contentType)) return formTextPayload(contentType, text);
     if (isXmlContentType(contentType)) {
-      // There is no XML masking: a body that names a secret is left out.
-      if (mentionsSecret(text)) return omittedPayload(contentType);
-      return { kind: ApiPayloadKind.XML, contentType, xmlBody: truncate(text) };
+      // There is no XML masking: a body that names a secret, or is too large to look through, is left out.
+      if (text.length > PAYLOAD_MAX || mentionsSecret(text)) return omittedPayload(contentType);
+      return { kind: ApiPayloadKind.XML, contentType, xmlBody: text };
     }
     return jsonTextPayload(contentType, text);
   } catch {
@@ -283,32 +285,27 @@ function omittedPayload(contentType: string | undefined): ApiPayload {
   return { kind: ApiPayloadKind.OMITTED, contentType };
 }
 
-function parses(text: string): boolean {
-  try {
-    JSON.parse(text);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** A JSON body, or one of unspecified type, which is kept only when it parses. */
 function jsonTextPayload(contentType: string | undefined, text: string): ApiPayload | undefined {
-  const cut = text.length > PAYLOAD_MAX;
-  const valid = parses(text);
-  if (!valid && !isJsonContentType(contentType)) return undefined;
-  let jsonBody: string | undefined;
-  if (valid && !cut) jsonBody = maskJson(text);
-  else if (mentionsSecret(text)) return omittedPayload(contentType);
-  else jsonBody = truncate(text);
-  return { kind: ApiPayloadKind.JSON, contentType, jsonBody };
+  const isJson = isJsonContentType(contentType);
+  if (text.length > PARSE_MAX) return isJson ? omittedPayload(contentType) : undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    if (!isJson) return undefined;
+    if (text.length > PAYLOAD_MAX || mentionsSecret(text)) return omittedPayload(contentType);
+    return { kind: ApiPayloadKind.JSON, contentType, jsonBody: text };
+  }
+  return { kind: ApiPayloadKind.JSON, contentType, jsonBody: truncate(maskJson(parsed)) };
 }
 
 function formTextPayload(contentType: string | undefined, text: string): ApiPayload {
+  if (text.length > PARSE_MAX) return omittedPayload(contentType);
   const fields = [...new URLSearchParams(text)];
   // JSON, XML or a bare token sent under a form content type would end up in the field names.
   const notAForm = /^\s*[[{<]/.test(text) || fields.some(([name]) => isSecretValue(name));
-  if (notAForm && mentionsSecret(text)) return omittedPayload(contentType);
+  if (notAForm && (text.length > PAYLOAD_MAX || mentionsSecret(text))) return omittedPayload(contentType);
   return formFieldsPayload(contentType, fields);
 }
 
@@ -317,8 +314,10 @@ export function formFieldsPayload(contentType: string | undefined, fields: [stri
   const formFields: Record<string, string> = {};
   for (const [name, value] of fields) {
     const masked = maskField(name, value);
-    if (masked.length > PAYLOAD_MAX && mentionsSecret(masked)) return omittedPayload(contentType);
-    formFields[name] = truncate(masked) || '';
+    const kept = truncate(masked) || '';
+    // Only what is sent needs looking through.
+    if (masked.length > PAYLOAD_MAX && mentionsSecret(kept)) return omittedPayload(contentType);
+    formFields[name] = kept;
   }
   return { kind: ApiPayloadKind.FORM_URLENCODED, contentType, formFields };
 }

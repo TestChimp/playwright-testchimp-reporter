@@ -159,7 +159,7 @@ Secrets are masked in your own test process, before anything is attached or uplo
 - **By value**, under any name: a JWT, or a value starting with `Bearer `.
 - **Kept**: `tokenType`, `tokenExpiresAt`, `passwordPolicy`, `secretRotationEnabled`, `cookieConsent`, `passwordless`, `pinned`, `secretary`, `keyboard`, `monkey`.
 
-The name, its place and its JSON type stay, so schema coverage is not affected: a string becomes `***`, a number `0`, booleans and `null` stay, and under a secret name objects and arrays keep their shape with every value masked. A body that cannot be parsed (XML too) or is over 64 KB is left out when it mentions a secret name or carries a JWT or bearer value; the call itself is kept. A secret under another name, or inside a longer string (JSON text in a field, a token in a URL value), is not found.
+The name, its place and its JSON type stay, so schema coverage is not affected: a string becomes `***`, a number `0`, booleans and `null` stay, and under a secret name objects and arrays keep their shape with every value masked. A JSON body is written out again after masking, so spacing, repeated keys and the exact digits of very large numbers are not kept. A body that names a secret or carries a JWT or bearer value is left out when it cannot be parsed (XML too). Any body over 64 KB that cannot be parsed, XML included, is left out unread, and so is any JSON or form body over 2 MB; the call itself is kept. A secret under another name, or inside a longer string (JSON text in a field, a token in a URL value), is not found.
 
 ```bash
 export TESTCHIMP_API_KEY=your-api-key

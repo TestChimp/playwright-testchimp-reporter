@@ -148,9 +148,13 @@ Calls from pages the test opens are best effort: before such a page or context c
 
 Secrets are masked in your own test process, before anything is attached or uploaded. This is always on. It applies to request and response JSON bodies (at any depth and inside arrays), form fields, query parameters, and URL path segments that are tokens. Headers other than the content type are not captured, and multipart bodies are not captured.
 
-- **By name**, ignoring case, `_`, `-` and spaces: `password`, `passwd`, `pwd`, `passcode`, `secret`, `client secret`, `token`, `access token`, `refresh token`, `id token`, `auth token`, `api key`, `private key`, `authorization`, `cookie`, `set-cookie`, `session id`, `otp`, `pin`, `cvv`, `card number`. In `user[password]` or `user.password` each part counts.
+- **By name.** A name is split into words at camelCase, `_`, `-`, `.`, spaces and digits, ignoring case. It is masked when:
+  - its last word is `password`, `passwd`, `pwd`, `passcode`, `passphrase`, `secret`, `token`, `otp`, `pin`, `cvv`, `cvc`, `cookie`, `authorization`, `credential`, `credentials` or `signature`: `newPassword`, `confirm_password`, `sessionToken`, `X-Auth-Token`, `password2`;
+  - or its last two words are `api key`, `private key`, `access key`, `secret key`, `session id`, `card number`, `client secret` or `pin code`: `x-api-key`, `AWS_SECRET_ACCESS_KEY`;
+  - or the whole name is `jwt`, `apikey` or `sid` (also `sessionid`, `setcookie`, `accesstoken`, `refreshtoken`, `idtoken`, `authtoken`, `clientsecret`, `privatekey`, `cardnumber`).
+  - In `user[password]` or `password[confirmation]` each bracketed part is read as a level of nesting.
 - **By value**, under any name: a JWT, or a value starting with `Bearer `.
-- **Only the whole name matches**: `tokenType`, `tokenCount`, `passwordless`, `pinned` and `secretary` keep their values. So do `newPassword`, `confirmPassword`, `sessionToken` or `x-api-key`: add names like these with `TESTCHIMP_API_COVERAGE_MASK_FIELDS=newPassword,confirmPassword,x-api-key`.
+- **Kept**: `tokenType`, `tokenCount`, `passwordless`, `passwordPolicy`, `pinned`, `secretary`, `keyboard`, `monkey`, `cookieConsent`. So are names where the secret word is not last, such as `passwordConfirmation`; add those with `TESTCHIMP_API_COVERAGE_MASK_FIELDS=passwordConfirmation`.
 
 The name, its place and its JSON type stay, so schema coverage is not affected: a string becomes `***`, a number `0`, booleans and `null` stay, and under a secret name objects and arrays keep their shape with every value masked. A body that cannot be parsed (XML too) or is over 64 KB is left out when it mentions a secret name or carries a JWT or bearer value; the call itself is kept. A secret under another name, or inside a longer string (JSON text in a field, a token in a URL value), is not found.
 

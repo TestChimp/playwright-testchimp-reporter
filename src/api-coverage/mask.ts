@@ -5,23 +5,57 @@
 
 const MASK = '***';
 
-/** Compared without case, `_`, `-` and spaces, against the whole name and its `[...]` and `.` parts. */
-const SECRET_NAMES = [
-  'password', 'passwd', 'pwd', 'passcode', 'secret', 'clientsecret', 'token', 'accesstoken', 'refreshtoken',
-  'idtoken', 'authtoken', 'apikey', 'privatekey', 'authorization', 'cookie', 'setcookie', 'sessionid', 'otp', 'pin',
-  'cvv', 'cardnumber',
-];
+/** A name is masked when its last word is one of these, */
+const LAST_WORD = new Set([
+  'password', 'passwd', 'pwd', 'passcode', 'passphrase', 'secret', 'token', 'otp', 'pin', 'cvv', 'cvc', 'cookie',
+  'authorization', 'credential', 'credentials', 'signature',
+]);
+/** or its last two words are one of these, */
+const LAST_TWO_WORDS = new Set([
+  'api key', 'private key', 'access key', 'secret key', 'session id', 'card number', 'client secret', 'pin code',
+]);
+/** or the whole name, its words run together, is one of these or of the single words above. */
+const WHOLE_NAME = new Set([
+  'jwt', 'apikey', 'sid', 'sessionid', 'setcookie', 'accesstoken', 'refreshtoken', 'idtoken', 'authtoken',
+  'clientsecret', 'privatekey', 'cardnumber',
+]);
+
+/** Splits at camelCase, and at anything that is not a letter (`_`, `-`, `.`, spaces, digits). */
+function wordsOf(name: string): string[] {
+  return name
+    .replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2')
+    .replace(/(\p{Lu}+)(\p{Lu}\p{Ll})/gu, '$1 $2')
+    .toLowerCase()
+    .split(/[^\p{L}]+/u)
+    .filter(Boolean);
+}
+
+function isBuiltInSecret(name: string): boolean {
+  const words = wordsOf(name);
+  const whole = words.join('');
+  return (
+    LAST_WORD.has(words[words.length - 1] ?? '') ||
+    LAST_TWO_WORDS.has(words.slice(-2).join(' ')) ||
+    WHOLE_NAME.has(whole) ||
+    LAST_WORD.has(whole)
+  );
+}
 
 const normalise = (name: string): string => name.toLowerCase().replace(/[_\-\s]/g, '');
 
-/** The built-in names and those in TESTCHIMP_API_COVERAGE_MASK_FIELDS (comma separated). */
-function secretNames(): Set<string> {
-  const extra = (process.env.TESTCHIMP_API_COVERAGE_MASK_FIELDS || '').split(',').map(normalise).filter(Boolean);
-  return new Set([...SECRET_NAMES, ...extra]);
+/** The names in TESTCHIMP_API_COVERAGE_MASK_FIELDS (comma separated), compared without case, `_`, `-`, spaces. */
+function extraNames(): Set<string> {
+  return new Set((process.env.TESTCHIMP_API_COVERAGE_MASK_FIELDS || '').split(',').map(normalise).filter(Boolean));
 }
 
-function isSecretName(name: string, names: Set<string>): boolean {
-  return names.has(normalise(name)) || name.split(/[[\].]+/).some((part) => names.has(normalise(part)));
+/** Each `[...]` part of a name is a level of nesting, so a secret part covers what is under it, as in JSON. */
+function isSecretName(name: string, extra: Set<string>): boolean {
+  return (
+    isBuiltInSecret(name) ||
+    name.split(/[[\]]+/).some(isBuiltInSecret) ||
+    extra.has(normalise(name)) ||
+    name.split(/[[\].]+/).some((part) => extra.has(normalise(part)))
+  );
 }
 
 /** A JWT (or the longer encrypted form), or a bearer credential. */
@@ -33,16 +67,15 @@ export function isSecretValue(value: string): boolean {
 export function mentionsSecret(text: string): boolean {
   const plain = text.replace(/\\u([0-9a-fA-F]{4})|%([0-9a-fA-F]{2})/g, (_m, u, p) => String.fromCharCode(parseInt(u ?? p, 16)));
   if (/eyJ[\w-]*\.[\w-]+\./.test(plain) || /\bbearer\s+[\w.~+/=-]{4}/i.test(plain)) return true;
-  const names = secretNames();
+  const extra = extraNames();
   const word = /[A-Za-z][\w-]*/g;
   let previous = '';
   let previousEnd = -2;
   for (let m = word.exec(plain); m; m = word.exec(plain)) {
-    const current = normalise(m[0]);
+    const current = m[0];
     // Two words with one space between them, for names like "card number".
-    if (names.has(current) || (m.index === previousEnd + 1 && plain[previousEnd] === ' ' && names.has(previous + current))) {
-      return true;
-    }
+    const pair = m.index === previousEnd + 1 && plain[previousEnd] === ' ' ? `${previous} ${current}` : undefined;
+    if (isSecretName(current, extra) || (pair && isSecretName(pair, extra))) return true;
     previous = current;
     previousEnd = word.lastIndex;
   }
@@ -54,7 +87,7 @@ export function mentionsSecret(text: string): boolean {
  * precision, spacing, repeated keys) is as it was.
  */
 export function maskJson(text: string): string {
-  const names = secretNames();
+  const extra = extraNames();
   const stack: { object: boolean; secret: boolean; next: boolean; expectKey: boolean }[] = [];
   const token = /"[^"\\]*(?:\\[\s\S][^"\\]*)*"|-?\d[\d.eE+-]*|[{}[\]:,]/g;
   const parts: string[] = [];
@@ -80,7 +113,7 @@ export function maskJson(text: string): string {
     } else if (t[0] === '"') {
       if (top?.object && top.expectKey) {
         top.expectKey = false;
-        top.next = top.secret || isSecretName(JSON.parse(t), names);
+        top.next = top.secret || isSecretName(JSON.parse(t), extra);
       } else if (secretHere() || isSecretValue(JSON.parse(t))) {
         replace(m.index, token.lastIndex, `"${MASK}"`);
       }
@@ -93,7 +126,7 @@ export function maskJson(text: string): string {
 
 /** One named value from a form or a query string. */
 export function maskField(name: string, value: string): string {
-  return isSecretName(name, secretNames()) || isSecretValue(value) ? MASK : value;
+  return isSecretName(name, extraNames()) || isSecretValue(value) ? MASK : value;
 }
 
 export function maskQueryParams(params: Record<string, string> | undefined): Record<string, string> | undefined {

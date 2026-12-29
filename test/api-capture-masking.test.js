@@ -6,6 +6,7 @@ const {
   attachApiCoverageCapture,
   drainApiCoverageInteractions,
   PAYLOAD_MAX,
+  maskedTarget,
 } = require('../dist/api-coverage/capture');
 const { ApiRequestRecorder, buildRequestPayload } = require('../dist/api-coverage/request-capture');
 
@@ -84,6 +85,56 @@ describe('masking JSON bodies', () => {
 
   it('masks an unspecified content type that parses as JSON', () => {
     assert.equal(textToApiPayload(undefined, '{"token":"fake"}').jsonBody, '{"token":"***"}');
+  });
+});
+
+/** Names are split into words; the last one or two decide. */
+const MASKED = [
+  'newPassword', 'confirm_password', 'currentPassword', 'sessionToken', 'x-api-key', 'X-Auth-Token', 'refresh-token',
+  'apiKey', 'APIKey', 'user.password', 'password2', 'oauth2Token', 'passphrase', 'clientSecret', 'client_secret', 'otp',
+  'pin', 'pinCode', 'pin_code', 'cvv', 'cvc', 'cookie', 'Set-Cookie', 'Proxy-Authorization', 'credential',
+  'awsCredentials', 'signature', 'x-hub-signature', 'privateKey', 'ssh_private_key', 'accessKey', 'secretKey',
+  'AWS_SECRET_ACCESS_KEY', 'sessionId', 'PHPSESSID_session_id', 'cardNumber', 'card number', 'jwt', 'JWT', 'apikey',
+  'sid', 'user[password]', 'password[0]', 'secret[value]',
+  // Written as one word.
+  'sessionid', 'setcookie', 'accesstoken', 'refreshtoken', 'idtoken', 'authtoken', 'clientsecret', 'privatekey',
+  'cardnumber',
+];
+const KEPT = [
+  'tokenType', 'tokenCount', 'passwordless', 'passwordPolicy', 'pinned', 'secretary', 'keyboard', 'monkey',
+  'cookieConsent', 'key', 'primaryKey', 'publicKey', 'session', 'id', 'userId', 'cardHolder', 'number', 'code',
+  'zipCode', 'spin', 'opinion', 'aside', 'sidebar', 'jwtIssuer', 'signatureRequired', 'user.name', 'items[0]',
+];
+
+describe('matching names by their words', () => {
+  for (const [names, expected] of [[MASKED, '***'], [KEPT, 'fake-value']]) {
+    const verb = expected === '***' ? 'masks' : 'keeps';
+
+    it(`${verb} them in JSON at any depth`, () => {
+      for (const name of names) {
+        assert.deepEqual(json({ a: [{ [name]: 'fake-value' }] }), { a: [{ [name]: expected }] }, name);
+      }
+    });
+
+    it(`${verb} them in form and multipart fields and in query parameters`, async () => {
+      for (const name of names) {
+        const encoded = `${encodeURIComponent(name)}=fake-value`;
+        assert.equal(textToApiPayload(FORM_CT, encoded).formFields[name], expected, `form ${name}`);
+        const form = new FormData();
+        form.append(name, 'fake-value');
+        const call = { urlOrRequest: '/a', options: { form }, startedAtMillis: 0 };
+        assert.equal(buildRequestPayload(call).formFields[name], expected, `multipart ${name}`);
+        assert.equal(maskedTarget(`https://x.test/a?${encoded}`).queryParams[name], expected, `query ${name}`);
+      }
+    });
+  }
+
+  it('drops an unparseable body that names one, and keeps one that does not', () => {
+    for (const name of ['newPassword', 'X-Auth-Token', 'password2', 'pin_code']) {
+      omitted(textToApiPayload('application/xml', `<a ${name}="fake">`), 'application/xml');
+    }
+    const kept = '<a tokenType="x" passwordPolicy="y" cookieConsent="z" keyboard="k">';
+    assert.equal(textToApiPayload('application/xml', kept).xmlBody, kept);
   });
 });
 

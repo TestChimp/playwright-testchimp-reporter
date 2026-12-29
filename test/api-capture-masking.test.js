@@ -198,7 +198,7 @@ describe('masking form bodies', () => {
   });
 
   it('drops a form whose cut field mentions a secret', () => {
-    omitted(textToApiPayload(FORM_CT, `blob=password:fake ${'a'.repeat(PAYLOAD_MAX)}`), FORM_CT);
+    omitted(textToApiPayload(FORM_CT, `blob=password fake ${'a'.repeat(PAYLOAD_MAX)}`), FORM_CT);
     const long = textToApiPayload(FORM_CT, `note=${'a'.repeat(PAYLOAD_MAX + 10)}&password=fake`);
     assert.equal(long.formFields.note.length, PAYLOAD_MAX);
     assert.equal(long.formFields.password, '***');
@@ -332,13 +332,13 @@ describe('secrets the re-review found', () => {
   it('are masked inside a longer string, whatever the body size', () => {
     const value = {
       url: `https://x.test/?t=${FAKE_JWT}&n=1`,
-      curl: "curl -H 'Authorization: Bearer x' https://x.test",
+      curl: "curl -H 'X: Bearer x' https://x.test",
       both: `sent bearer ${FAKE_JWT}, then ${FAKE_JWT}`,
       after: `x eyJx..${FAKE_JWT}`,
     };
     const masked = {
       url: 'https://x.test/?t=***&n=1',
-      curl: "curl -H 'Authorization: Bearer ***' https://x.test",
+      curl: "curl -H 'X: Bearer ***' https://x.test",
       both: 'sent bearer ***, then ***',
       after: 'x eyJx..***',
     };
@@ -358,5 +358,70 @@ describe('secrets the re-review found', () => {
     assert.equal(long.formFields.password, '***');
     assert.deepEqual(json({ a: 'eyJjdXQ', b: 'eyJjdXQub2Zm.eyJ', c: 'Bearer cut' }), { a: '***', b: '***', c: '***' });
     for (const text of ['{"data":"eyJjdXQ', '{"data":"Bearer x']) omitted(textToApiPayload(JSON_CT, text), JSON_CT);
+  });
+});
+
+describe('secrets held in string values', () => {
+  const cases = {
+    log: 'login password=LEAK',
+    colon: "Authorization: Basic LEAK",
+    encoded: 'next=%22client_secret%22%3A%22LEAK%22',
+    pair: 'x-api-key = LEAK',
+    plural: 'tokens: LEAK',
+    escaped: '{\\"password\\":\\"LEAK',
+    short: 'user=a&pin=LEAK',
+    camel: 'userPin=LEAK',
+    connection: 'Server=a;Oldpwd=LEAK',
+    cut: '%20eyJLEAK',
+    plus: '+Bearer+LEAK',
+  };
+  const inPlace = {
+    tab: ['sent Bearer\tLEAK.', 'sent Bearer\t***'],
+    percent: ['q=Bearer%20LEAK&n=1', 'q=Bearer%20***&n=1'],
+    plussed: ['q=Bearer+LEAK&n=1', 'q=Bearer+***&n=1'],
+  };
+  const kept = ['spin=1 topt: 2 inside: 3', 'tokenType=a passwordPolicy: b', 'the password is required', 'at 12:30', '[1:2'];
+  const big = 'a'.repeat(PAYLOAD_MAX);
+  const bodies = (value) => {
+    const small = json(value);
+    const cut = textToApiPayload(JSON_CT, JSON.stringify({ ...value, big })).jsonBody;
+    assert.ok(cut.startsWith(JSON.stringify(small).slice(0, -1)), cut.slice(0, 300));
+    return small;
+  };
+
+  it('mask the whole value when a secret word is assigned in it, at any body size', () => {
+    const expected = Object.fromEntries(Object.keys(cases).map((k) => [k, '***']));
+    assert.deepEqual(bodies(cases), expected);
+    assert.deepEqual(textToApiPayload(FORM_CT, new URLSearchParams(cases).toString()).formFields, expected);
+    for (const value of Object.values(cases)) {
+      assert.equal(maskedTarget(`https://x.test/a?q=${encodeURIComponent(value)}`).queryParams.q, '***', value);
+    }
+  });
+
+  it('mask an encoded or tabbed bearer token where it stands', () => {
+    const value = Object.fromEntries(Object.entries(inPlace).map(([k, v]) => [k, v[0]]));
+    assert.deepEqual(bodies(value), Object.fromEntries(Object.entries(inPlace).map(([k, v]) => [k, v[1]])));
+  });
+
+  it('keep text that assigns no secret', () => {
+    assert.deepEqual(json(kept), kept);
+  });
+
+  it('mask JSON held in a string by walking it, three deep', () => {
+    const wrap = (value) => JSON.stringify({ n: 1, payload: value });
+    const one = bodies({ payload: '{"password":"LEAK","keep":"me"}' });
+    assert.equal(one.payload, '{"password":"***","keep":"me"}');
+    assert.equal(json({ a: wrap(wrap('{"password":"LEAK"}')) }).a, wrap(wrap('{"password":"***"}')));
+    assert.doesNotMatch(JSON.stringify(json({ a: wrap(wrap(wrap('{"password":"LEAK"}'))) })), /LEAK/);
+    assert.equal(json({ a: ' { "keep" : 1.50 } ' }).a, ' { "keep" : 1.50 } ');
+    assert.equal(json({ a: '{"token":"LEAK","token":null}' }).a, '{"token":null}');
+    const form = textToApiPayload(FORM_CT, new URLSearchParams({ data: '[{"otp":1}]' }).toString());
+    assert.equal(form.formFields.data, '[{"otp":0}]');
+  });
+
+  it('drop an unparseable body that holds one', () => {
+    for (const text of ['{"a":"Bearer%20LEAK', '{"a":"Bearer+LEAK', '{"a":"Oldpwd=LEAK', '{"a":"%20eyJLEAK']) {
+      omitted(textToApiPayload(JSON_CT, text), JSON_CT);
+    }
   });
 });

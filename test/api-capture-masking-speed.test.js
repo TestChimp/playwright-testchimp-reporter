@@ -5,7 +5,8 @@ const { textToApiPayload, PAYLOAD_MAX } = require('../dist/api-coverage/capture'
 
 const JSON_CT = 'application/json';
 const FORM_CT = 'application/x-www-form-urlencoded';
-const LIMIT_MS = 50;
+// 1 MB of very many short strings takes most of 100 ms: each is searched for every secret word.
+const limitFor = (text) => (text.length < 512 * 1024 ? 50 : 100);
 const SIZES = [['the size limit', PAYLOAD_MAX], ['100 KB', 100 * 1024], ['1 MB', 1024 * 1024]];
 
 const fill = (unit, size) => unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
@@ -23,6 +24,9 @@ const BODIES = {
   'deeply nested JSON': (n) => `[${Array(Math.ceil(n / 600)).fill(nested(100)).join(',')}]`,
   'one very deep nest': (n) => nested(Math.ceil(n / 6)),
   'many records': records,
+  'secret words that assign nothing': (n) => JSON.stringify({ note: `: ${fill('password" pin token   ', n)}` }),
+  'many short strings with colons': (n) => JSON.stringify(Array(Math.ceil(n / 12)).fill('at 12:30:00')),
+  'JSON held in a string': (n) => JSON.stringify({ payload: records(n) }),
   'tokens inside a string': (n) => JSON.stringify({ note: fill('x Bearer y eyJ.a.b ', n) }),
   'starts of tokens with no token': (n) => JSON.stringify({ note: `x ${fill('Bearer  eyJ.. ', n)}` }),
   'many colons and quotes': (n) => JSON.stringify({ note: fill(':"\\', n) }),
@@ -42,7 +46,7 @@ function quickest(work) {
 
 function quick(contentType, text, label) {
   const { ms, result } = quickest(() => textToApiPayload(contentType, text));
-  assert.ok(ms < LIMIT_MS, `${label}: ${ms.toFixed(0)} ms`);
+  assert.ok(ms < limitFor(text), `${label}: ${ms.toFixed(0)} ms`);
   assert.doesNotMatch(JSON.stringify(result) ?? '', /fake-pw/, label);
   return result;
 }

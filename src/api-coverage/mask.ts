@@ -80,13 +80,51 @@ function isSecretName(name: string, extra: Set<string>): boolean {
   );
 }
 
-/** A value that starts as a bearer credential or a JWT, whole or cut. */
+/** A value that starts as a bearer credential or a JWT, whole or cut, also URL encoded. */
 export function isSecretValue(value: string): boolean {
-  return /^\s*(?:[Bb][Ee][Aa][Rr][Ee][Rr]\s|eyJ)/.test(value);
+  return /^(?:\s|%20|\+)*(?:[Bb][Ee][Aa][Rr][Ee][Rr](?:\s|%20|\+)|eyJ)/.test(value);
 }
 
-const TOKEN_CHAR = /[\w.~+/=-]/;
+const lowerAscii = (text: string): string => text.replace(/[A-Z]/g, (c) => c.toLowerCase());
+
+/** What may stand between `Bearer` and its token. */
+const BEARER_GAP = [' ', '\t', '%20', '+'];
+const TOKEN_CHAR = /[\w.~+/=%-]/;
 const JWT_CHAR = /[\w.-]/;
+
+/** Every secret word as it may be written before `=` or `:`. One that ends in another is found by that one. */
+const ASSIGNED_WORDS = [
+  ...SECRET_WORDS,
+  ...WORD_ENDINGS,
+  'sid',
+  ...[...SECRET_PAIRS].flatMap((pair) => ['_', '-', ' ', ''].map((joint) => pair.replace(' ', joint))),
+].filter((word, i, all) => all.indexOf(word) === i && !all.some((other) => other !== word && word.endsWith(other)));
+/** These count only at the start of a word, so that `spin=` and `inside:` stay. */
+const WHOLE_ONLY = new Set(['pin', 'otp', 'cvv', 'cvc', 'jwt', 'sid']);
+/** What may stand between a secret word and its `=` or `:`, three at most. */
+const BEFORE_ASSIGN = ['"', "'", ' ', '\t', '\\', '%22', '%27', '%20', '+'];
+const ASSIGN = ['=', ':', '%3d', '%3a'];
+
+/** Whether the text gives a secret word a value: `password=x`, `"token": "x"`, also URL encoded. */
+function assignsSecret(text: string): boolean {
+  if (!text.includes('=') && !text.includes(':') && !text.includes('%3')) return false;
+  const lower = lowerAscii(text);
+  return ASSIGNED_WORDS.some((word) => {
+    for (let at = lower.indexOf(word); at >= 0; at = lower.indexOf(word, at + 1)) {
+      // A capital starts a word too, as in `userPin`.
+      if (WHOLE_ONLY.has(word) && /[a-z]/.test(lower[at - 1] ?? '') && !/[A-Z]/.test(text[at]!)) continue;
+      let next = at + word.length;
+      if (lower[next] === 's') next += 1;
+      for (let skipped = 0; skipped < 3; skipped += 1) {
+        const gap = BEFORE_ASSIGN.find((unit) => lower.startsWith(unit, next));
+        if (!gap) break;
+        next += gap.length;
+      }
+      if (ASSIGN.some((sign) => lower.startsWith(sign, next))) return true;
+    }
+    return false;
+  });
+}
 
 function endOfRun(text: string, from: number, char: RegExp): number {
   let end = from;
@@ -107,14 +145,15 @@ function maskRanges(text: string, ranges: [number, number][]): string {
 }
 
 function maskBearers(text: string): string {
+  if (!/bearer/i.test(text)) return text;
+  const lower = lowerAscii(text);
   const ranges: [number, number][] = [];
-  const lower = /bearer /i.test(text) ? text.replace(/[A-Z]/g, (c) => c.toLowerCase()) : '';
-  for (let at = lower.indexOf('bearer '); at >= 0; ) {
-    let start = at + 7;
-    while (text[start] === ' ') start += 1;
-    const end = endOfRun(text, start, TOKEN_CHAR);
+  for (let at = lower.indexOf('bearer'); at >= 0; ) {
+    let start = at + 6;
+    for (let gap; (gap = BEARER_GAP.find((unit) => text.startsWith(unit, start))); ) start += gap.length;
+    const end = start > at + 6 ? endOfRun(text, start, TOKEN_CHAR) : start;
     if (end > start) ranges.push([start, end]);
-    at = lower.indexOf('bearer ', Math.max(end, start));
+    at = lower.indexOf('bearer', end);
   }
   return maskRanges(text, ranges);
 }
@@ -139,16 +178,32 @@ function maskJwts(text: string): string {
   return maskRanges(text, ranges);
 }
 
-/** The whole value when it starts like a secret, otherwise the tokens inside it. */
-function maskValue(value: string): string {
-  return isSecretValue(value) ? MASK : maskJwts(maskBearers(value));
+/** How deep JSON held in strings is walked. */
+const NESTED_MAX = 3;
+
+/**
+ * A string value: JSON held in it is masked like a body; otherwise the whole value when it starts like a secret or
+ * gives a secret word a value, and if not, the tokens inside it.
+ */
+function maskValue(value: string, isSecret: (name: string) => boolean, depth = 0): string {
+  if (isSecretValue(value)) return MASK;
+  if (depth < NESTED_MAX && /^\s*[[{]/.test(value)) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      parsed = undefined;
+    }
+    if (parsed !== undefined) return maskParsed(value, parsed, isSecret, depth + 1);
+  }
+  return assignsSecret(value) ? MASK : maskJwts(maskBearers(value));
 }
 
 /** For text we cannot take apart: whether it names a secret, or carries a JWT or bearer credential anywhere. */
 export function mentionsSecret(text: string): boolean {
   const plain = text.replace(/\\u([0-9a-fA-F]{4})|%([0-9a-fA-F]{2})/g, (_m, u, p) => String.fromCharCode(parseInt(u ?? p, 16)));
   // Any `eyJ`: a token in a body we cannot take apart may be cut.
-  if (plain.includes('eyJ') || /\bbearer\s+[\w.~+/=-]/i.test(plain)) return true;
+  if (plain.includes('eyJ') || /\bbearer[\s+]+[\w.~/=-]/i.test(plain) || assignsSecret(text)) return true;
   const isSecret = secretNames();
   const word = /[A-Za-z][\w-]*/g;
   let previous = '';
@@ -191,7 +246,10 @@ function pairsIn(text: string): number {
  * and is left out.
  */
 export function maskJson(text: string, parsed: unknown): string {
-  const isSecret = secretNames();
+  return maskParsed(text, parsed, secretNames(), 0);
+}
+
+function maskParsed(text: string, parsed: unknown, isSecret: (name: string) => boolean, depth: number): string {
   const root = [parsed];
   let masked = false;
   let pairs = 0;
@@ -207,7 +265,7 @@ export function maskJson(text: string, parsed: unknown): string {
       if (value && typeof value === 'object') stack.push([value as Record<string, unknown>, under]);
       else {
         let mask = value;
-        if (typeof value === 'string') mask = under ? MASK : maskValue(value);
+        if (typeof value === 'string') mask = under ? MASK : maskValue(value, isSecret, depth);
         else if (under && typeof value === 'number') mask = 0;
         if (mask !== value) {
           node[key] = mask;
@@ -221,7 +279,8 @@ export function maskJson(text: string, parsed: unknown): string {
 
 /** One named value from a form or a query string. */
 export function maskField(name: string, value: string): string {
-  return isSecretName(name, extraNames()) ? MASK : maskValue(value);
+  const isSecret = secretNames();
+  return isSecret(name) ? MASK : maskValue(value, isSecret);
 }
 
 export function maskQueryParams(params: Record<string, string> | undefined): Record<string, string> | undefined {

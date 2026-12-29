@@ -111,6 +111,7 @@ Set these so the reporter can talk to TestChimp (env vars override programmatic 
 | `TESTCHIMP_COVERAGE_KEEP_RAW` | No | `1`/`true` keeps the run's raw coverage files (`.testchimp/coverage/raw/<batch>` under the folder Playwright runs from) after a successful upload, for debugging. By default they are deleted once the evidence is uploaded and the batch closed; they are always kept when the upload fails or a collector still needs them. Gitignore `**/.testchimp/coverage/` either way. |
 | `TESTCHIMP_COVERAGE_INCREMENTAL` | No | Browser coverage is converted after each test while the suite runs, so the end of the run only uploads. `0`/`false` converts everything at the end instead. |
 | `TESTCHIMP_API_COVERAGE_URL_REGEX` | No | Optional client-side URL allow-list regex (full URL). |
+| `TESTCHIMP_API_COVERAGE_MASK_FIELDS` | No | Extra field names to mask in captured calls, comma separated (see **Secrets are masked**). |
 | `TESTCHIMP_API_COVERAGE_BODY_TIMEOUT_MS` | No | Per-response body read timeout in ms (default **1500**). |
 | `TESTCHIMP_API_COVERAGE_DRAIN_TIMEOUT_MS` | No | Test teardown drain timeout in ms (default **5000**). |
 | `TESTCHIMP_RUM_AUTOMATION_SET_PREFIX` | No | Override set-URL prefix (default `testchimp-rum://truecoverage/v1/set?p=` + base64url JSON). |
@@ -128,15 +129,30 @@ If `TESTCHIMP_API_KEY` is missing, the reporter logs a warning and disables repo
 
 Captured calls:
 - `fetch` and XHR requests the browser page makes.
+- The same from pages the test opens itself: popups (sign-in popups too), new tabs, `browser.newPage()`, `browser.newContext()`, `chromium.launch()`, `launchPersistentContext()`, `connectOverCDP()` and pages made in a test-scoped fixture, `beforeEach` or `afterEach`.
 - The `request` fixture, in tests, fixtures and `beforeEach`/`afterEach`.
 - `page.request` and `context.request`.
 - Contexts the test creates with `playwright.request.newContext()` or the imported `request.newContext()`.
 
 Not captured:
 - Calls in `beforeAll` and `afterAll`, which belong to no single test.
+- Pages and contexts created in `beforeAll`, `afterAll` or a worker fixture, also when a test uses them, and a context kept from an earlier test. A context belongs to the test that created it.
+- On newer Playwright versions, contexts created in a fixture that sets its own `timeout`: such a fixture cannot be told from a worker fixture there.
 - Other HTTP clients, such as axios, Node `fetch` and supertest.
 
-Calls made for test setup inside a test or `beforeEach` count too. Use `TESTCHIMP_API_COVERAGE_URL_REGEX` to narrow which calls are captured.
+Calls made for test setup inside a test or `beforeEach` count too. Third-party hosts (identity providers, payment pages, analytics) are included unless `TESTCHIMP_API_COVERAGE_URL_REGEX` narrows which calls are captured.
+
+Calls from pages the test opens are best effort: before such a page or context closes, and at the end of the test, the fixtures wait for response bodies still being read, at most 500 ms in one test (250 ms while code coverage is on, which shares that budget). A body that takes longer is left out. Up to 500 of these calls are kept per test.
+
+#### Secrets are masked
+
+Secrets are masked in your own test process, before anything is attached or uploaded. This is always on. It applies to request and response JSON bodies (at any depth and inside arrays), form fields, query parameters, and URL path segments that are tokens. Headers other than the content type are not captured, and multipart bodies are not captured.
+
+- **By name**, ignoring case, `_`, `-` and spaces: `password`, `passwd`, `pwd`, `passcode`, `secret`, `client secret`, `token`, `access token`, `refresh token`, `id token`, `auth token`, `api key`, `private key`, `authorization`, `cookie`, `set-cookie`, `session id`, `otp`, `pin`, `cvv`, `card number`. In `user[password]` or `user.password` each part counts.
+- **By value**, under any name: a JWT, or a value starting with `Bearer `.
+- **Only the whole name matches**: `tokenType`, `tokenCount`, `passwordless`, `pinned` and `secretary` keep their values. So do `newPassword`, `confirmPassword`, `sessionToken` or `x-api-key`: add names like these with `TESTCHIMP_API_COVERAGE_MASK_FIELDS=newPassword,confirmPassword,x-api-key`.
+
+The name, its place and its JSON type stay, so schema coverage is not affected: a string becomes `***`, a number `0`, booleans and `null` stay, and under a secret name objects and arrays keep their shape with every value masked. A body that cannot be parsed (XML too) or is over 64 KB is left out when it mentions a secret name or carries a JWT or bearer value; the call itself is kept. A secret under another name, or inside a longer string (JSON text in a field, a token in a URL value), is not found.
 
 ```bash
 export TESTCHIMP_API_KEY=your-api-key

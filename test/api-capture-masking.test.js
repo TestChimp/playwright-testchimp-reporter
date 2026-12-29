@@ -102,6 +102,10 @@ const MASKED = [
   // Written as one word.
   'sessionid', 'setcookie', 'accesstoken', 'refreshtoken', 'idtoken', 'authtoken', 'clientsecret', 'privatekey',
   'cardnumber',
+  // Any secret word or pair anywhere in a name.
+  'tokenValue', 'tokenString', 'secretValue', 'secretName', 'apiKeyValue', 'apikeyValue', 'cookieHeader',
+  'otpCode', 'pinNumber', 'cvvNumber', 'cvcCode', 'authorizationHeader', 'credentialJson', 'signatureValue',
+  'jwtIssuer', 'privateKeyPem', 'accessKeyId', 'secretKeyBase', 'sessionIdValue', 'cardNumberLast4',
 ];
 const KEPT = [
   'tokenType', 'tokenCount', 'passwordless', 'passwordPolicy', 'pinned', 'secretary', 'keyboard', 'monkey',
@@ -109,8 +113,12 @@ const KEPT = [
   'zipCode', 'passwordRules', 'passwordLength', 'password_strength', 'passwordHint', 'passwordType',
   'passwordChanged', 'passwordChangedAt', 'password_changed_at', 'passwordExpires', 'passwordExpiry',
   'passwordExpiresAt', 'passwordRequired', 'passwordEnabled', 'passwordReset', 'passwordCount',
-  // Token and secret count only as the last word.
-  'secretName', 'tokenValue', 'spin', 'opinion', 'aside', 'sidebar', 'jwtIssuer', 'signatureRequired', 'user.name', 'items[0]',
+  'spin', 'opinion', 'aside', 'sidebar', 'user.name', 'items[0]',
+  // A describing last word: it is about a secret and does not hold one.
+  'tokenPolicy', 'tokenRules', 'tokenLength', 'tokenStrength', 'tokenHint', 'tokenChanged', 'tokenIssuedAt',
+  'tokenExpiresAt', 'tokenExpires', 'tokenExpiry', 'tokenTtl', 'tokenLifetime', 'otpRequired',
+  'secretRotationEnabled', 'tokenReset', 'tokenFormat', 'tokenKind', 'tokenUrl', 'token_endpoint', 'apiKeyType',
+  'signatureRequired', 'passwordResetUrl',
 ];
 
 describe('matching names by their words', () => {

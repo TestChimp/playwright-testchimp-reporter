@@ -5,26 +5,21 @@
 
 const MASK = '***';
 
-/** A name with any of these words is masked, */
-const PASSWORD_WORDS = new Set(['password', 'passwd', 'pwd', 'passcode', 'passphrase']);
-/** unless it ends with one of these, which describe a password and do not hold one. A final "at" is skipped. */
-const ABOUT_A_PASSWORD = new Set([
-  'policy', 'rules', 'length', 'strength', 'hint', 'type', 'changed', 'expires', 'expiry', 'required', 'enabled',
-  'reset', 'count',
-]);
-/** A name is also masked when its last word is one of these, */
-const LAST_WORD = new Set([
+/** A name is masked when any of its words is one of these (the last line: two words written as one), */
+const SECRET_WORDS = new Set([
   'password', 'passwd', 'pwd', 'passcode', 'passphrase', 'secret', 'token', 'otp', 'pin', 'cvv', 'cvc', 'cookie',
-  'authorization', 'credential', 'credentials', 'signature',
+  'authorization', 'credential', 'credentials', 'signature', 'jwt',
+  'apikey', 'sessionid', 'setcookie', 'accesstoken', 'refreshtoken', 'idtoken', 'authtoken', 'clientsecret',
+  'privatekey', 'cardnumber',
 ]);
-/** or its last two words are one of these, */
-const LAST_TWO_WORDS = new Set([
-  'api key', 'private key', 'access key', 'secret key', 'session id', 'card number', 'client secret', 'pin code',
+/** or two words in a row are one of these, */
+const SECRET_PAIRS = new Set([
+  'api key', 'private key', 'access key', 'secret key', 'session id', 'card number', 'client secret',
 ]);
-/** or the whole name, its words run together, is one of these or of the single words above. */
-const WHOLE_NAME = new Set([
-  'jwt', 'apikey', 'sid', 'sessionid', 'setcookie', 'accesstoken', 'refreshtoken', 'idtoken', 'authtoken',
-  'clientsecret', 'privatekey', 'cardnumber',
+/** unless its last word is one of these: such a name is about a secret and does not hold one. */
+const DESCRIBING = new Set([
+  'policy', 'rules', 'length', 'strength', 'hint', 'type', 'count', 'changed', 'at', 'expires', 'expiry', 'ttl',
+  'lifetime', 'required', 'enabled', 'reset', 'consent', 'format', 'kind', 'url', 'endpoint',
 ]);
 
 /** Splits at camelCase, and at anything that is not a letter (`_`, `-`, `.`, spaces, digits). */
@@ -40,14 +35,10 @@ function wordsOf(name: string): string[] {
 function isBuiltInSecret(name: string): boolean {
   const words = wordsOf(name);
   const whole = words.join('');
-  const end = words[words.length - (words[words.length - 1] === 'at' ? 2 : 1)] ?? '';
-  return (
-    (words.some((word) => PASSWORD_WORDS.has(word)) && !ABOUT_A_PASSWORD.has(end)) ||
-    LAST_WORD.has(words[words.length - 1] ?? '') ||
-    LAST_TWO_WORDS.has(words.slice(-2).join(' ')) ||
-    WHOLE_NAME.has(whole) ||
-    LAST_WORD.has(whole)
-  );
+  // The whole name run together is for names like `p_w_d`; `sid` counts only as the whole name.
+  if (SECRET_WORDS.has(whole) || whole === 'sid') return true;
+  if (DESCRIBING.has(words[words.length - 1] ?? '')) return false;
+  return words.some((word, i) => SECRET_WORDS.has(word) || SECRET_PAIRS.has(`${word} ${words[i + 1]}`));
 }
 
 const normalise = (name: string): string => name.toLowerCase().replace(/[_\-\s]/g, '');

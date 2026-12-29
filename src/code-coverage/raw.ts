@@ -16,6 +16,8 @@ export interface V8FunctionCoverage {
   functionName?: string;
   isBlockCoverage?: boolean;
   ranges: { startOffset: number; endOffset: number; count: number }[];
+  /** Set by the recorder when one take showed the whole function ran. See {@link ranWhole}. */
+  ranWhole?: boolean;
 }
 
 export interface RawScript {
@@ -325,62 +327,25 @@ function overlayHits(into: V8FunctionCoverage[], hits: V8FunctionCoverage[]): vo
       if (hit) hit.count = Math.max(hit.count, r.count);
       else existing.ranges.push({ ...r });
     }
-    markRan(existing.ranges, h.ranges);
+    if (h.ranWhole) dropUnrunRanges(existing);
   }
 }
 
-type Range = V8FunctionCoverage['ranges'][number];
-
 /**
- * The count at every offset of one function's ranges, as back-to-back pieces: the smallest range over an offset
- * wins, the later one of two the same size. Ranges merged from several takes need not nest.
+ * Whether one take, as V8 sent it, shows the whole function ran: it has block data and no range without a count.
+ * A list merged from several takes cannot show this, nor can a take without block data (a page attached late),
+ * which only says the function was called.
  */
-function paint(ranges: Range[]): Range[] {
-  const edges = [...new Set(ranges.flatMap((r) => [r.startOffset, r.endOffset]))].sort((a, b) => a - b);
-  const edgeAt = new Map(edges.map((offset, i) => [offset, i]));
-  const counts: (number | undefined)[] = new Array(Math.max(0, edges.length - 1));
-  // The first unpainted piece at or after i, so that each piece is painted once.
-  const next = edges.map((_, i) => i);
-  const free = (i: number) => {
-    while (next[i] !== i) i = next[i] = next[next[i]];
-    return i;
-  };
-  const winnersFirst = ranges
-    .slice()
-    .reverse()
-    .sort((a, b) => a.endOffset - a.startOffset - (b.endOffset - b.startOffset) || b.startOffset - a.startOffset);
-  for (const r of winnersFirst) {
-    const end = edgeAt.get(r.endOffset)!;
-    for (let i = free(edgeAt.get(r.startOffset)!); i < end; i = free(i + 1)) {
-      counts[i] = r.count;
-      next[i] = i + 1;
-    }
-  }
-  const out: Range[] = [];
-  counts.forEach((count, i) => {
-    if (count !== undefined) out.push({ startOffset: edges[i], endOffset: edges[i + 1], count });
-  });
-  return out;
+export function ranWhole(take: V8FunctionCoverage): boolean {
+  return take.isBlockCoverage === true && take.ranges.length > 0 && take.ranges.every((r) => r.count > 0);
 }
 
 /**
- * Adds to `into` a counted range wherever `from` ran and `into` says it did not. V8 sends a sub-range only where
- * the count differs from the range around it, so a later run of the whole function sends nothing that would replace
- * an earlier sub-range with no count. It only ever adds coverage, and only what `from` ran.
+ * For a function that ran whole. V8 sends a sub-range only where the count differs from the range around it, so
+ * such a run sends nothing that would replace an earlier sub-range with no count: those are removed here.
  */
-export function markRan(into: Range[], from: Range[]): void {
-  if (!into.some((r) => r.count <= 0)) return;
-  const mine = paint(into);
-  const theirs = paint(from);
-  for (let i = 0, j = 0; i < mine.length && j < theirs.length; ) {
-    const a = mine[i];
-    const b = theirs[j];
-    const startOffset = Math.max(a.startOffset, b.startOffset);
-    const endOffset = Math.min(a.endOffset, b.endOffset);
-    if (startOffset < endOffset && a.count <= 0 && b.count > 0) into.push({ startOffset, endOffset, count: b.count });
-    if (a.endOffset <= endOffset) i++;
-    if (b.endOffset <= endOffset) j++;
-  }
+export function dropUnrunRanges(f: V8FunctionCoverage): void {
+  f.ranges = f.ranges.filter((r) => r.count > 0);
 }
 
 export function readScript(batchDir: string, hash: string): string | undefined {

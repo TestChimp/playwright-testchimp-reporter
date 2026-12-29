@@ -13,7 +13,7 @@ import {
   isCodeCoverageActive,
   waitForCoverageReady,
   cacheSourceMap,
-  markRan,
+  dropUnrunRanges,
   writeClientTest,
   readScript,
   type RawClientTest,
@@ -54,10 +54,9 @@ export function mergeResults(into: RecorderResult, from: RecorderResult): void {
     for (const f of hit.functions) {
       const existing = byKey.get(functionKey(f));
       if (existing) {
-        const before = existing.ranges.map((r) => ({ ...r }));
         mergeRanges(existing.ranges, f.ranges);
-        markRan(existing.ranges, before);
-        markRan(existing.ranges, f.ranges);
+        existing.ranWhole ||= f.ranWhole;
+        if (existing.ranWhole) dropUnrunRanges(existing);
       } else {
         cur.functions.push(f);
         byKey.set(functionKey(f), f);

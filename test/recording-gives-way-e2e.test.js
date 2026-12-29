@@ -76,8 +76,8 @@ describe('recording gives way to the test', { skip }, () => {
     assert.equal(located.length, 1);
   });
 
-  it('captures API calls of the `page` fixture only', () => {
-    assert.deepEqual(get('API capture').api, ['/api/default']);
+  it('captures API calls of the `page` fixture and of a page the test opens', () => {
+    assert.deepEqual([...get('API capture').api].sort(), ['/api/default', '/api/other']);
   });
 
   it('takes about as long per context for six contexts of a large app as for one', async () => {

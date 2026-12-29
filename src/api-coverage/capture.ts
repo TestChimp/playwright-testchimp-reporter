@@ -439,30 +439,15 @@ function instrumentRouteFulfill(route: Route): void {
     if (augmented[ROUTE_FULFILL_INSTRUMENTED]) return;
 
     const originalFulfill = route.fulfill.bind(route);
-    const instrumentedFulfill: Route['fulfill'] = (options) => {
-      const request = markFulfilledRequest(route);
-      try {
-        const result = originalFulfill(options);
-        if (!request) return result;
-        // Normalize thenables so a non-Promise return cannot throw TypeError into the test.
-        return Promise.resolve(result).catch((error) => {
-          fulfilledRequests.delete(request);
-          throw error;
-        });
-      } catch (error) {
-        if (request) fulfilledRequests.delete(request);
-        throw error;
-      }
-    };
+    const instrumentedFulfill = getForwards().fulfill(
+      originalFulfill,
+      () => markFulfilledRequest(route),
+      (request: object) => fulfilledRequests.delete(request),
+    ) as Route['fulfill'];
 
     const clearAndForward =
-      <M extends 'continue' | 'fallback' | 'abort'>(methodName: M): Route[M] => {
-        const original = route[methodName].bind(route) as Route[M];
-        return ((...args: Parameters<Route[M]>) => {
-          clearFulfilledRequest(route);
-          return (original as (...a: Parameters<Route[M]>) => ReturnType<Route[M]>)(...args);
-        }) as Route[M];
-      };
+      <M extends 'continue' | 'fallback' | 'abort'>(methodName: M): Route[M] =>
+        getForwards().clear(route[methodName].bind(route), () => clearFulfilledRequest(route)) as Route[M];
 
     replaced.push({ name: 'fulfill', descriptor: replaceRouteMethod(route, 'fulfill', instrumentedFulfill) });
     for (const methodName of ['continue', 'fallback', 'abort'] as const) {
@@ -493,9 +478,15 @@ function instrumentRouteFulfill(route: Route): void {
 // Playwright ignores `node:` frames when it finds the caller of an API step, so a `route` step keeps pointing
 // at the user's line.
 type Forward = (original: unknown, map: unknown) => unknown;
-let forwards: { route: Forward; unroute: Forward } | undefined;
+type Forwards = {
+  route: Forward;
+  unroute: Forward;
+  fulfill: (original: unknown, mark: unknown, forget: unknown) => unknown;
+  clear: (original: unknown, clear: unknown) => unknown;
+};
+let forwards: Forwards | undefined;
 
-function getForwards(): { route: Forward; unroute: Forward } {
+function getForwards(): Forwards {
   return (forwards ??= vm.runInThisContext(
     `({
       route: (original, wrap) => async function route(url, handler, options) {
@@ -504,9 +495,28 @@ function getForwards(): { route: Forward; unroute: Forward } {
       unroute: (original, wrapped) => async function unroute(url, handler) {
         return handler ? original(url, wrapped(handler)) : original(url);
       },
+      // A thenable is turned into a Promise so that it cannot throw a TypeError into the test.
+      fulfill: (original, mark, forget) => function fulfill(options) {
+        const request = mark();
+        try {
+          const result = original(options);
+          if (!request) return result;
+          return Promise.resolve(result).catch((error) => {
+            forget(request);
+            throw error;
+          });
+        } catch (error) {
+          if (request) forget(request);
+          throw error;
+        }
+      },
+      clear: (original, clear) => function (...args) {
+        clear();
+        return original(...args);
+      },
     })`,
     { filename: 'node:testchimp/api-routes' },
-  ) as { route: Forward; unroute: Forward });
+  ) as Forwards);
 }
 
 /**

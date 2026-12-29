@@ -96,6 +96,9 @@ const MASKED = [
   'awsCredentials', 'signature', 'x-hub-signature', 'privateKey', 'ssh_private_key', 'accessKey', 'secretKey',
   'AWS_SECRET_ACCESS_KEY', 'sessionId', 'PHPSESSID_session_id', 'cardNumber', 'card number', 'jwt', 'JWT', 'apikey',
   'sid', 'user[password]', 'password[0]', 'secret[value]',
+  // The password family anywhere in a name.
+  'passwordConfirmation', 'password_confirmation', 'passwordRepeat', 'password_again', 'confirmPasswordInput',
+  'passwdConfirm', 'pwdValue', 'passcodeEntry', 'passphraseBackup', 'password_reset_code', 'user[password_again]',
   // Written as one word.
   'sessionid', 'setcookie', 'accesstoken', 'refreshtoken', 'idtoken', 'authtoken', 'clientsecret', 'privatekey',
   'cardnumber',
@@ -103,7 +106,11 @@ const MASKED = [
 const KEPT = [
   'tokenType', 'tokenCount', 'passwordless', 'passwordPolicy', 'pinned', 'secretary', 'keyboard', 'monkey',
   'cookieConsent', 'key', 'primaryKey', 'publicKey', 'session', 'id', 'userId', 'cardHolder', 'number', 'code',
-  'zipCode', 'spin', 'opinion', 'aside', 'sidebar', 'jwtIssuer', 'signatureRequired', 'user.name', 'items[0]',
+  'zipCode', 'passwordRules', 'passwordLength', 'password_strength', 'passwordHint', 'passwordType',
+  'passwordChanged', 'passwordChangedAt', 'password_changed_at', 'passwordExpires', 'passwordExpiry',
+  'passwordExpiresAt', 'passwordRequired', 'passwordEnabled', 'passwordReset', 'passwordCount',
+  // Token and secret count only as the last word.
+  'secretName', 'tokenValue', 'spin', 'opinion', 'aside', 'sidebar', 'jwtIssuer', 'signatureRequired', 'user.name', 'items[0]',
 ];
 
 describe('matching names by their words', () => {

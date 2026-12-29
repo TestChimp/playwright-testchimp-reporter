@@ -5,7 +5,14 @@
 
 const MASK = '***';
 
-/** A name is masked when its last word is one of these, */
+/** A name with any of these words is masked, */
+const PASSWORD_WORDS = new Set(['password', 'passwd', 'pwd', 'passcode', 'passphrase']);
+/** unless it ends with one of these, which describe a password and do not hold one. A final "at" is skipped. */
+const ABOUT_A_PASSWORD = new Set([
+  'policy', 'rules', 'length', 'strength', 'hint', 'type', 'changed', 'expires', 'expiry', 'required', 'enabled',
+  'reset', 'count',
+]);
+/** A name is also masked when its last word is one of these, */
 const LAST_WORD = new Set([
   'password', 'passwd', 'pwd', 'passcode', 'passphrase', 'secret', 'token', 'otp', 'pin', 'cvv', 'cvc', 'cookie',
   'authorization', 'credential', 'credentials', 'signature',
@@ -33,7 +40,9 @@ function wordsOf(name: string): string[] {
 function isBuiltInSecret(name: string): boolean {
   const words = wordsOf(name);
   const whole = words.join('');
+  const end = words[words.length - (words[words.length - 1] === 'at' ? 2 : 1)] ?? '';
   return (
+    (words.some((word) => PASSWORD_WORDS.has(word)) && !ABOUT_A_PASSWORD.has(end)) ||
     LAST_WORD.has(words[words.length - 1] ?? '') ||
     LAST_TWO_WORDS.has(words.slice(-2).join(' ')) ||
     WHOLE_NAME.has(whole) ||

@@ -5,7 +5,7 @@
  * Flush before tear-down via CDP `Page.frameStartedNavigating` (and Playwright nav wraps in the fixture).
  * Optional `pollMs` / `TESTCHIMP_COVERAGE_POLL_MS` is a safety net only; default is off.
  */
-import { hashSource, type RawScript, type V8FunctionCoverage } from './raw';
+import { hashSource, markRan, type RawScript, type V8FunctionCoverage } from './raw';
 
 export interface CdpLike {
   send(method: string, params?: Record<string, unknown>): Promise<any>;
@@ -78,6 +78,7 @@ function mergeHitFunctions(into: HitFn[], from: V8FunctionCoverage[]): void {
       continue;
     }
     mergeRanges(existing.ranges, f.ranges.filter((r) => r.count > 0));
+    markRan(existing.ranges, f.ranges);
   }
 }
 

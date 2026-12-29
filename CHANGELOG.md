@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.1
+
+- Browser line coverage could be too low; numbers may rise after upgrading.
+
 ## 1.4.0
 
 With API capture on (`TESTCHIMP_ENABLE_API_CAPTURE`), **more request and response data is uploaded than before**, and secrets in it are now masked.

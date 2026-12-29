@@ -13,6 +13,7 @@ import {
   isCodeCoverageActive,
   waitForCoverageReady,
   cacheSourceMap,
+  markRan,
   writeClientTest,
   readScript,
   type RawClientTest,
@@ -52,8 +53,12 @@ export function mergeResults(into: RecorderResult, from: RecorderResult): void {
     const byKey = new Map(cur.functions.map((f) => [functionKey(f), f]));
     for (const f of hit.functions) {
       const existing = byKey.get(functionKey(f));
-      if (existing) mergeRanges(existing.ranges, f.ranges);
-      else {
+      if (existing) {
+        const before = existing.ranges.map((r) => ({ ...r }));
+        mergeRanges(existing.ranges, f.ranges);
+        markRan(existing.ranges, before);
+        markRan(existing.ranges, f.ranges);
+      } else {
         cur.functions.push(f);
         byKey.set(functionKey(f), f);
       }

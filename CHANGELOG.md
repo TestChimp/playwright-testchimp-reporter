@@ -15,6 +15,7 @@ Browser code coverage now includes pages that were missed. Your numbers may rise
 - `markScreenState` uses the `test` object you installed on, so it no longer fails when the current folder holds another copy of Playwright.
 - A browser component that maps no functions is named in the log, with a hint about source maps.
 - When the JaCoCo agent is gone at the end of a run, the log suggests the coverage teardown.
+- A shared page left with a dialog open before its recorder had started no longer adds up to 500 ms to every later test.
 
 ## 1.3.1
 

@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { tracking, startTest, attached, withinBudget } = require('../dist/page-tracking.js');
+const { tracking, startTest, attached, takeAtTestEnd, withinBudget } = require('../dist/page-tracking.js');
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -37,4 +37,13 @@ it('counts answered waits, and overlapping waits once', async () => {
   await withinBudget(delay(100));
   const spent = tracking().spentMs;
   assert.ok(spent >= 195 && spent < 290, `${spent}`);
+});
+
+it('does not wait at a test end for a recorder that a dialog keeps from starting', async () => {
+  startTest();
+  // A page whose dialog opened while its recorder was starting: `ready` does not settle while the dialog is open.
+  const entry = { records: true, closed: false, dialog: true, ready: new Promise(() => {}), recorder: { recording: false } };
+  const since = Date.now();
+  await takeAtTestEnd(entry, true);
+  assert.ok(Date.now() - since < 100, `${Date.now() - since} ms`);
 });

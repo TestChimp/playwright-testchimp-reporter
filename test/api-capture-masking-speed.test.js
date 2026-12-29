@@ -54,6 +54,15 @@ function quick(contentType, text, label) {
 }
 
 describe('masking speed', () => {
+  it('stays quick on 1 MB with extra names', () => {
+    process.env.TESTCHIMP_API_COVERAGE_MASK_FIELDS = 'ssn,tax_file_number,date_of_birth';
+    try {
+      for (const make of Object.values(BODIES)) quick(JSON_CT, make(1024 * 1024), 'with extra names');
+    } finally {
+      delete process.env.TESTCHIMP_API_COVERAGE_MASK_FIELDS;
+    }
+  });
+
   for (const [size, n] of SIZES) {
     for (const [what, make] of Object.entries(BODIES)) {
       it(`JSON, ${what}, ${size}`, () => {

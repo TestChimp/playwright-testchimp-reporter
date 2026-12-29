@@ -127,8 +127,8 @@ function nameStart(text: string, end: number): number {
  * Whether the text gives a secret name a value: `password=x`, `"tokenValue": "x"`, also URL encoded. One pass over
  * the `=` and `:` signs; the whole name before each is judged by the name rule.
  */
-function assignsSecret(text: string, isSecret: (name: string) => boolean): boolean {
-  if (!HOLDS_SECRET_WORD.test(text)) return false;
+function assignsSecret(text: string, isSecret: NameRule): boolean {
+  if (!isSecret.holds.test(text)) return false;
   const lower = lowerAscii(text);
   SIGN.lastIndex = 0;
   for (let sign = SIGN.exec(text); sign; sign = SIGN.exec(text)) {
@@ -140,12 +140,15 @@ function assignsSecret(text: string, isSecret: (name: string) => boolean): boole
     }
     const start = nameStart(text, end);
     let name = text.slice(start, end);
-    // Two words with one space between them, for names like "card number".
-    if (text[start - 1] === ' ') name = `${text.slice(nameStart(text, start - 1), start - 1)} ${name}`;
-    if (!HOLDS_SECRET_WORD.test(name)) continue;
-    name = name.replace(/%5b/gi, '[').replace(/%5d/gi, ']');
-    // `Oldpwd=` in a connection string: `pwd` counts at the end of a word too.
-    if (isSecret(name) || /pwds?$/i.test(name)) return true;
+    // Also with the word before it, one space away, for names like "card number".
+    const names = [name];
+    if (text[start - 1] === ' ') names.push(`${text.slice(nameStart(text, start - 1), start - 1)} ${name}`);
+    for (const each of names) {
+      if (!isSecret.holds.test(each)) continue;
+      name = each.replace(/%5b/gi, '[').replace(/%5d/gi, ']');
+      // `Oldpwd=` in a connection string: `pwd` counts at the end of a word too.
+      if (isSecret(name) || /pwds?$/i.test(name)) return true;
+    }
   }
   return false;
 }
@@ -213,7 +216,7 @@ const NESTED_MAX = 3;
  * A string value: JSON held in it is masked like a body; otherwise the whole value when it starts like a secret or
  * gives a secret word a value, and if not, the tokens inside it.
  */
-function maskValue(value: string, isSecret: (name: string) => boolean, depth = 0): string {
+function maskValue(value: string, isSecret: NameRule, depth = 0): string {
   if (isSecretValue(value)) return MASK;
   if (depth < NESTED_MAX && /^\s*[[{]/.test(value)) {
     let parsed: unknown;
@@ -247,15 +250,23 @@ export function mentionsSecret(text: string): boolean {
   return false;
 }
 
+/** The name rule for one body; `holds` finds text that has any word or extra name the rule could mask. */
+type NameRule = ((name: string) => boolean) & { holds: RegExp };
+
 /** `isSecretName`, worked out once for each name in a body. */
-function secretNames(): (name: string) => boolean {
+function secretNames(): NameRule {
   const extra = extraNames();
   const known = new Map<string, boolean>();
-  return (name) => {
+  // An extra name is kept without `_`, `-` and spaces, so any of them may stand between its letters.
+  const written = [...extra].map((name) => [...name].map((c) => c.replace(/[.*+?^${}()|[\]\\]/, '\\$&')).join('[_\\s-]?'));
+  const rule = (name: string): boolean => {
     let secret = known.get(name);
     if (secret === undefined) known.set(name, (secret = isSecretName(name, extra)));
     return secret;
   };
+  return Object.assign(rule, {
+    holds: written.length ? new RegExp([HOLDS_SECRET_WORD.source, ...written].join('|'), 'i') : HOLDS_SECRET_WORD,
+  });
 }
 
 /** How many `name: value` pairs the text of a valid JSON body has. More than were parsed: a name is repeated. */
@@ -277,7 +288,7 @@ export function maskJson(text: string, parsed: unknown): string {
   return maskParsed(text, parsed, secretNames(), 0);
 }
 
-function maskParsed(text: string, parsed: unknown, isSecret: (name: string) => boolean, depth: number): string {
+function maskParsed(text: string, parsed: unknown, isSecret: NameRule, depth: number): string {
   const root = [parsed];
   let masked = false;
   let pairs = 0;

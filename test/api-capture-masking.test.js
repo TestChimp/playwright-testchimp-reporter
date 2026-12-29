@@ -480,3 +480,26 @@ describe('the whole name before an assignment decides', () => {
     }
   });
 });
+
+describe('extra names inside strings and pairs', () => {
+  afterEach(() => delete process.env.TESTCHIMP_API_COVERAGE_MASK_FIELDS);
+
+  it('are masked like built-in names, at any body size', () => {
+    process.env.TESTCHIMP_API_COVERAGE_MASK_FIELDS = 'ssn,Tax_File-Number';
+    const body = {
+      a: 'ssn=LEAK',
+      b: 'login ssn: LEAK',
+      c: 'x&user[ssn]=LEAK',
+      d: 'tax_file_number=LEAK',
+      e: '%22taxFileNumber%22%3A%22LEAK',
+      headers: [{ name: 'SSN', value: 'LEAK' }],
+      kept: 'ssnType=a',
+    };
+    const expected = { a: '***', b: '***', c: '***', d: '***', e: '***', headers: [{ name: 'SSN', value: '***' }], kept: 'ssnType=a' };
+    for (const size of [10 * 1024, 100 * 1024]) {
+      const sent = textToApiPayload(JSON_CT, JSON.stringify({ ...body, big: 'a'.repeat(size) })).jsonBody;
+      assert.ok(sent.startsWith(JSON.stringify(expected).slice(0, -1)), `${size}: ${sent.slice(0, 300)}`);
+    }
+    omitted(textToApiPayload('application/xml', '<a>ssn=LEAK</a>'), 'application/xml');
+  });
+});

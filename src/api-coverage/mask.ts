@@ -178,6 +178,10 @@ function maskJwts(text: string): string {
   return maskRanges(text, ranges);
 }
 
+/** `{"name": "Cookie", "value": "..."}`, as in header lists: a secret name under one of these covers those. */
+const NAMING_KEYS = new Set(['name', 'key', 'field', 'param', 'parameter', 'header', 'label']);
+const HELD_KEYS = new Set(['value', 'val', 'values', 'content', 'data', 'text']);
+
 /** How deep JSON held in strings is walked. */
 const NESTED_MAX = 3;
 
@@ -259,8 +263,14 @@ function maskParsed(text: string, parsed: unknown, isSecret: (name: string) => b
     const named = !Array.isArray(node);
     const keys = Object.keys(node);
     if (named) pairs += keys.length;
+    const namesSecret =
+      named &&
+      keys.some((key) => {
+        const name = node[key];
+        return typeof name === 'string' && NAMING_KEYS.has(key.toLowerCase()) && isSecret(name);
+      });
     for (const key of keys) {
-      const under = secret || (named && isSecret(key));
+      const under = secret || (named && (isSecret(key) || (namesSecret && HELD_KEYS.has(key.toLowerCase()))));
       const value = node[key];
       if (value && typeof value === 'object') stack.push([value as Record<string, unknown>, under]);
       else {

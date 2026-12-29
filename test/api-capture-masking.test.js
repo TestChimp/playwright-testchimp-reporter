@@ -425,3 +425,39 @@ describe('secrets held in string values', () => {
     }
   });
 });
+
+describe('a secret named beside its value', () => {
+  const big = 'a'.repeat(PAYLOAD_MAX);
+
+  it('is masked, at any body size', () => {
+    const body = { name: 'password', value: 'LEAK' };
+    assert.deepEqual(json(body), { name: 'password', value: '***' });
+    const cut = textToApiPayload(JSON_CT, JSON.stringify({ ...body, big })).jsonBody;
+    assert.match(cut, /^\{"name":"password","value":"\*\*\*"/);
+  });
+
+  it('is masked in a header list, and others are kept', () => {
+    const headers = [
+      { name: 'Cookie', value: 'LEAK' },
+      { Name: 'X-Api-Key', Value: 'LEAK' },
+      { name: 'accept', value: 'text/html' },
+    ];
+    assert.deepEqual(json({ log: { headers } }).log.headers, [
+      { name: 'Cookie', value: '***' },
+      { Name: 'X-Api-Key', Value: '***' },
+      { name: 'accept', value: 'text/html' },
+    ]);
+  });
+
+  it('works for every naming and value key, keeping types', () => {
+    for (const naming of ['name', 'key', 'field', 'param', 'parameter', 'header', 'label']) {
+      for (const held of ['value', 'val', 'values', 'content', 'data', 'text']) {
+        const masked = json({ [held]: 'LEAK', [naming]: 'sessionToken' });
+        assert.deepEqual(masked, { [held]: '***', [naming]: 'sessionToken' }, `${naming} ${held}`);
+      }
+    }
+    assert.deepEqual(json({ key: 'pin', values: [1, 'LEAK'], id: 2 }), { key: 'pin', values: [0, '***'], id: 2 });
+    const kept = { name: 'tokenType', value: 'a', label: 7, data: 'b' };
+    assert.deepEqual(json(kept), kept);
+  });
+});

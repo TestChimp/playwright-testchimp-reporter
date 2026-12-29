@@ -162,6 +162,13 @@ for (const [label, env] of [['code coverage off', () => ({})], ['code coverage o
     it('does not hold up a test for a body that never ends', () => {
       const hang = t('a body that never ends');
       assert.ok(all(hang).length <= 1);
+      // Well under the 1.5 s a body read may take: the close did not wait for it beyond the budget.
+      assert.ok(hang.duration < 1400, `${hang.duration} ms`);
+    });
+
+    it('records a page the test measures and debugs itself, and contexts found over CDP', () => {
+      is('an added page the test measures and debugs itself', ['measured']);
+      is('a context that was there when the test connected over CDP', ['over-cdp']);
     });
 
     it('keeps at most 500 calls of a test', () => {

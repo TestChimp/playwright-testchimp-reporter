@@ -132,3 +132,24 @@ test('many calls', async ({ browser }) => {
   });
   await context.close();
 });
+
+test('an added page the test measures and debugs itself', async ({ browser }) => {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await page.coverage.startJSCoverage();
+  await (await context.newCDPSession(page)).send('Debugger.enable');
+  await page.goto(`${origin}/doc`);
+  await call(page, 'measured');
+  await page.coverage.stopJSCoverage();
+  await context.close();
+});
+
+test('a context that was there when the test connected over CDP', async () => {
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const launched = await chromium.launch({ args: [`--remote-debugging-port=${port}`] });
+  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+  const page = await openAndCall(browser.contexts()[0], 'over-cdp');
+  await page.close();
+  await browser.close();
+  await launched.close();
+});

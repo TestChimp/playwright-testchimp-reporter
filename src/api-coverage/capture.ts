@@ -297,7 +297,7 @@ function jsonTextPayload(contentType: string | undefined, text: string): ApiPayl
     if (text.length > PAYLOAD_MAX || mentionsSecret(text)) return omittedPayload(contentType);
     return { kind: ApiPayloadKind.JSON, contentType, jsonBody: text };
   }
-  return { kind: ApiPayloadKind.JSON, contentType, jsonBody: truncate(maskJson(parsed)) };
+  return { kind: ApiPayloadKind.JSON, contentType, jsonBody: truncate(maskJson(text, parsed)) };
 }
 
 function formTextPayload(contentType: string | undefined, text: string): ApiPayload {

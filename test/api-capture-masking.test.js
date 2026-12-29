@@ -70,7 +70,14 @@ describe('masking JSON bodies', () => {
     assert.deepEqual(json([FAKE_JWT]), ['***']);
   });
 
-  it('writes the body out again from what it parsed', () => {
+  it('keeps the bytes of a body in which nothing is masked', () => {
+    for (const text of ['{ "id": 12345678901234567890, "price": 1.50, "a":1,"a":2 }', '[ 1.0 ]', ' {"password" : null} ']) {
+      assert.equal(textToApiPayload(JSON_CT, text).jsonBody, text);
+      assert.equal(textToApiPayload(undefined, text).jsonBody, text);
+    }
+  });
+
+  it('writes the body out again when something is masked', () => {
     const text = '{ "price": 1.50, "password" : "fake\\"q", "a":1,"a":2 }';
     assert.equal(textToApiPayload(JSON_CT, text).jsonBody, '{"price":1.5,"password":"***","a":2}');
   });
@@ -110,6 +117,8 @@ const MASKED = [
   'csrfmiddlewaretoken', 'sessiontoken', 'authtoken', 'secretkey', 'accesskey', 'apisecret', 'xapikey', 'apikeys',
   'mypasswd', 'userpasscode', 'walletpassphrase', 'sessioncookie', 'appprivatekey', 'awssecretkey',
   'proxyauthorization', 'awscredential', 'hubsignature', 'usersessionid', 'JSESSIONID', 'PHPSESSID',
+  // The same for each word of a name.
+  'x-csrftoken', 'X-XSRF-TOKEN', 'X-CSRFToken', 'my_authtoken', 'x-userpassword', 'app.sharedsecrets',
   'passwordResetUrl', 'tokenUrl', 'token_endpoint', 'secretEndpoint',
 ];
 const KEPT = [

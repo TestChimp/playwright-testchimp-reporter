@@ -25,10 +25,10 @@ const DESCRIBING = new Set([
 ]);
 
 /**
- * A name written as one word (`confirmpassword`, `JSESSIONID`) is also masked when it ends with one of these. The
- * short secret words are not here, so that `spin` and `topt` stay.
+ * A word of a name (`confirmpassword`, `x-csrftoken`, `JSESSIONID`) is also secret when it ends with one of these.
+ * The short secret words are not here, so that `spin` and `topt` stay.
  */
-const ONE_WORD_ENDINGS = [
+const WORD_ENDINGS = [
   'password', 'passwd', 'passcode', 'passphrase', 'token', 'secret', 'cookie', 'apikey', 'secretkey', 'privatekey',
   'accesskey', 'authorization', 'credential', 'signature', 'sessionid', 'sessid',
 ];
@@ -51,9 +51,13 @@ function isBuiltInSecret(name: string): boolean {
   const whole = words.join('');
   // The whole name run together is for names like `p_w_d`; `sid` counts only as the whole name.
   if (listed(SECRET_WORDS, whole) || whole === 'sid') return true;
-  if (words.length === 1 && ONE_WORD_ENDINGS.some((end) => whole.endsWith(end) || whole.endsWith(`${end}s`))) return true;
   if (DESCRIBING.has(words[words.length - 1] ?? '')) return false;
-  return words.some((word, i) => listed(SECRET_WORDS, word) || listed(SECRET_PAIRS, `${word} ${words[i + 1]}`));
+  return words.some(
+    (word, i) =>
+      listed(SECRET_WORDS, word) ||
+      listed(SECRET_PAIRS, `${word} ${words[i + 1]}`) ||
+      WORD_ENDINGS.some((end) => word.endsWith(end) || word.endsWith(`${end}s`)),
+  );
 }
 
 const normalise = (name: string): string => name.toLowerCase().replace(/[_\-\s]/g, '');
@@ -121,12 +125,14 @@ function secretNames(): (name: string) => boolean {
 }
 
 /**
- * Masks a parsed body, in place, and writes it out again. Walks with its own stack, so that nesting cannot
- * overflow here; a body too deep to write out throws, and is left out.
+ * Masks a parsed body, in place. When nothing is masked the text is kept as it was; otherwise the body is written
+ * out again. Walks with its own stack, so that nesting cannot overflow here; a body too deep to write out throws,
+ * and is left out.
  */
-export function maskJson(parsed: unknown): string {
+export function maskJson(text: string, parsed: unknown): string {
   const isSecret = secretNames();
   const root = [parsed];
+  let masked = false;
   const stack: [Record<string, unknown>, boolean][] = [[root as unknown as Record<string, unknown>, false]];
   while (stack.length) {
     const [node, secret] = stack.pop()!;
@@ -135,12 +141,18 @@ export function maskJson(parsed: unknown): string {
       const under = secret || (named && isSecret(key));
       const value = node[key];
       if (value && typeof value === 'object') stack.push([value as Record<string, unknown>, under]);
-      else if (typeof value === 'string') {
-        if (under || isSecretValue(value)) node[key] = MASK;
-      } else if (under && typeof value === 'number') node[key] = 0;
+      else {
+        let mask = value;
+        if (typeof value === 'string') mask = under || isSecretValue(value) ? MASK : value;
+        else if (under && typeof value === 'number') mask = 0;
+        if (mask !== value) {
+          node[key] = mask;
+          masked = true;
+        }
+      }
     }
   }
-  return JSON.stringify(root[0]);
+  return masked ? JSON.stringify(root[0]) : text;
 }
 
 /** One named value from a form or a query string. */

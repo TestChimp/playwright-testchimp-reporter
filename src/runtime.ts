@@ -7,8 +7,6 @@
  */
 
 import { extendWebCodeCoverage } from './code-coverage/fixture';
-import * as path from 'path';
-import { createRequire } from 'module';
 import { buildCiTestInfoJson } from './ci-test-info';
 import {
   applyExploreChimpFixture,
@@ -53,7 +51,7 @@ import {
   type TestchimpSmartSmokeUseOptions,
 } from './smart-smoke';
 
-const pwRequire = createRequire(path.join(process.cwd(), 'package.json'));
+const INSTALLED = Symbol.for('testchimp.installed');
 
 /** Bound screen/state marker from the `markScreenState` Playwright fixture. */
 export type MarkScreenStateFixture = (screenName: string, stateName?: string) => Promise<void>;
@@ -247,23 +245,24 @@ function extendWebTraceTagging(test: any): any {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function addMarkScreenStateFixture(test: any, uiFixture: FixtureKey): any {
+  // `test.step` from the object we were given: loading Playwright again from the current folder can find another copy.
   const buildMarkFn = (fixtureTarget: unknown): MarkScreenStateFixture => {
     return async (screenName: string, stateName?: string) => {
       if (isExploreChimpEnabled()) {
         try {
-          await runExploreChimpMarkScreenState(fixtureTarget, screenName, stateName);
+          await runExploreChimpMarkScreenState(fixtureTarget, screenName, stateName, test);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           // eslint-disable-next-line no-console
           console.warn(`[TestChimp] ExploreChimp markScreenState failed (non-fatal): ${msg}`);
           try {
-            await runTraceOnlyMarkScreenState(screenName, stateName);
+            await runTraceOnlyMarkScreenState(test, screenName, stateName);
           } catch {
             // Trace step is best-effort; never fail the test for analytics.
           }
         }
       } else {
-        await runTraceOnlyMarkScreenState(screenName, stateName);
+        await runTraceOnlyMarkScreenState(test, screenName, stateName);
       }
     };
   };
@@ -311,6 +310,9 @@ function addMarkScreenStateFixture(test: any, uiFixture: FixtureKey): any {
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function installTrueCoverage(test: any, options: InstallTestChimpOptions = {}): any {
+  // A second install does nothing. The mark is a global symbol, so another copy of this package sees it too.
+  // A test derived with `extend` or `mergeTests` loses the mark; the fixtures themselves record a page once.
+  if (test?.[INSTALLED]) return test;
   const uiFixture = options.uiFixture ?? 'page';
 
   // Web (@playwright/test): only extend `page` + optional ExploreChimp — never touch `device` / mobile hooks.
@@ -369,6 +371,7 @@ export function installTrueCoverage(test: any, options: InstallTestChimpOptions 
     result = attachWebRumAutomationHooks(result);
   }
 
+  if (result && result !== test) Object.defineProperty(result, INSTALLED, { value: true });
   return result;
 }
 
@@ -380,7 +383,8 @@ export { isExploreChimpEnabled };
 const DEFAULT_SCREEN_STATE = 'default';
 
 /** Trace-only marker: Playwright `test.step` + console (ExploreChimp-off path for the fixture). */
-async function runTraceOnlyMarkScreenState(screenName: string, stateName?: string): Promise<void> {
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function runTraceOnlyMarkScreenState(test: any, screenName: string, stateName?: string): Promise<void> {
   const screen = String(screenName ?? '').trim();
   if (!screen) {
     return;
@@ -390,8 +394,6 @@ async function runTraceOnlyMarkScreenState(screenName: string, stateName?: strin
       ? String(stateName).trim()
       : DEFAULT_SCREEN_STATE;
   const title = `ScreenState: ${screen} | ${state}`;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const { test } = pwRequire('@playwright/test') as any;
   await test.step(title, async () => {
     // eslint-disable-next-line no-console
     console.log(`reached ${screen} | ${state}`);

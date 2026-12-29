@@ -282,7 +282,13 @@ export function createServerCollectors(components: any[], e: Env): ServerCollect
             const exec = await once(`${group}|dump`, async () => {
               const jar = await e.lib.ensureJacocoCli();
               const file = path.join(dir(group), 'jacoco.exec');
-              await e.lib.jacocoDump(e.lib.verifiedJar ? e.lib.verifiedJar(jar) : jar, c.endpoint, file, { reset: !e.shared });
+              try {
+                await e.lib.jacocoDump(e.lib.verifiedJar ? e.lib.verifiedJar(jar) : jar, c.endpoint, file, { reset: !e.shared });
+              } catch (err) {
+                // The library asks whether the agent is running; at the end of a run it usually was, and has been stopped.
+                if (/-javaagent/.test((err as Error).message)) console.log(`[TestChimp] code coverage: lost the JaCoCo agent at ${c.endpoint} during the run. If Playwright's webServer starts it, add globalTeardown: require.resolve('@testchimp/playwright/coverage-teardown') to your Playwright config.`);
+                throw err;
+              }
               return file;
             });
             const jar = e.lib.verifiedJar ? e.lib.verifiedJar(await e.lib.ensureJacocoCli()) : await e.lib.ensureJacocoCli();

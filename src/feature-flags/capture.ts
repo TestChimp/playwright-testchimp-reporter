@@ -331,7 +331,7 @@ export function trackResponseHeader(recorder: FlagEvaluationRecorder, response: 
 
 type ContextLike = Pick<BrowserContext, 'exposeBinding' | 'addInitScript' | 'on'>;
 
-const CONTEXT_ATTACHED = Symbol('testchimpFlagCaptureAttached');
+const CONTEXT_ATTACHED = Symbol.for('testchimpFlagCaptureAttached');
 
 /**
  * Wire one browser context: the page-side global and binding, response header reads for every page in
@@ -474,7 +474,7 @@ function fulfillBodyObject(options: { json?: unknown; body?: unknown } | undefin
   }
 }
 
-const ROUTE_FORCED_WRAPPED = Symbol('testchimpFlagRouteForcedWrapped');
+const ROUTE_FORCED_WRAPPED = Symbol.for('testchimpFlagRouteForcedWrapped');
 
 /**
  * Wrap `route.fulfill` once so a mocked provider bootstrap records its flags as FORCED. The original call
@@ -523,7 +523,7 @@ type RoutingTarget = {
   [ROUTING_INSTRUMENTED]?: boolean;
 };
 
-const ROUTING_INSTRUMENTED = Symbol('testchimpFlagRoutingInstrumented');
+const ROUTING_INSTRUMENTED = Symbol.for('testchimpFlagRoutingInstrumented');
 
 /** Wrap `route` so each handler registered after attach gets forced detection. `unroute` keeps identity. */
 function instrumentRouting(target: RoutingTarget, recorder: FlagEvaluationRecorder): void {
@@ -560,6 +560,7 @@ function instrumentRouting(target: RoutingTarget, recorder: FlagEvaluationRecord
 
 // ---- request fixture -------------------------------------------------------
 
+const REQUEST_WRAPPED = Symbol.for('testchimpFlagRequestWrapped');
 const REQUEST_METHODS = new Set(['fetch', 'get', 'post', 'put', 'patch', 'delete', 'head', 'options']);
 
 /**
@@ -568,9 +569,11 @@ const REQUEST_METHODS = new Set(['fetch', 'get', 'post', 'put', 'patch', 'delete
  * counted twice.
  */
 export function wrapApiRequestContext(request: APIRequestContext, recorder: FlagEvaluationRecorder): APIRequestContext {
-  if (!recorder.enabled) return request;
+  // Two installs chain two `request` fixtures; a second wrap would count every response twice.
+  if (!recorder.enabled || (request as unknown as { [REQUEST_WRAPPED]?: boolean })[REQUEST_WRAPPED]) return request;
   return new Proxy(request, {
     get(target, prop) {
+      if (prop === REQUEST_WRAPPED) return true;
       const value = Reflect.get(target, prop, target) as unknown;
       if (typeof value !== 'function') return value;
       const bound = (value as (...args: unknown[]) => unknown).bind(target);

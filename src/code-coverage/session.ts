@@ -593,6 +593,15 @@ export class CodeCoverageSession {
       }
       if (state || serverUnits.length) {
         const clientCount = await this.uploadEvidence(state, serverUnits, noteMem);
+        // With nothing at all, uploadEvidence has said so. A component that maps nothing while others mapped
+        // would otherwise be silent.
+        if (state && (clientCount > 0 || serverUnits.some((s) => s.units.length))) {
+          const mapped = new Set([...state.evidence.values()].map((u) => u.componentName));
+          for (const name of state.shas.keys()) {
+            if (mapped.has(name)) continue;
+            this.log(`code coverage: ${name} (browser) mapped no repo functions (check that the app serves source maps for it, and its sourceRoots).`);
+          }
+        }
         if (state && clientCount === 0) {
           for (const [name, sha] of state.shas) results.set(`${name}|browser`, { status: 'CODE_COLLECTOR_NOT_COLLECTED', buildSha: sha });
         }

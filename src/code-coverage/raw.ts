@@ -358,7 +358,20 @@ const MAX_MAP_BYTES = 20 * 1024 * 1024;
 /** Maps already tried by this process (hits and misses), so a failing map is not retried by every test. */
 const triedMaps = new Set<string>();
 
-export async function cacheSourceMap(batchDir: string, scriptUrl: string, source: string): Promise<void> {
+/** Fetches still running: whoever asks for the same map waits for the same fetch. */
+const fetchingMaps = new Map<string, Promise<void>>();
+
+export function cacheSourceMap(batchDir: string, scriptUrl: string, source: string): Promise<void> {
+  const id = `${batchDir}|${scriptUrl}`;
+  let pending = fetchingMaps.get(id);
+  if (!pending) {
+    pending = fetchSourceMap(batchDir, scriptUrl, source).finally(() => fetchingMaps.delete(id));
+    fetchingMaps.set(id, pending);
+  }
+  return pending;
+}
+
+async function fetchSourceMap(batchDir: string, scriptUrl: string, source: string): Promise<void> {
   try {
     const m = /\/\/[#@]\s*sourceMappingURL=([^\s'"]+)\s*$/.exec(source.slice(-2000));
     if (!m || m[1].startsWith('data:')) return;

@@ -81,6 +81,11 @@ describe('a later test that ran the whole function', () => {
     assert.deepEqual(unrun(overlaid(tail(), await recorded(head()))), span(40, 99));
   });
 
+  it('keeps the credit a test had from the first take', () => {
+    assert.deepEqual(unrun(overlaid(full(), [])), []);
+    assert.deepEqual(unrun(overlaid(tail(), [])), span(40, 99));
+  });
+
   it('leaves the cached inventory as it was, for the next test', async () => {
     const inventories = new Map([['h', script(tail())]]);
     raw.scriptsForTest('/x', { seen: ['h'], hits: [script(...(await recorded(full())))] }, inventories);

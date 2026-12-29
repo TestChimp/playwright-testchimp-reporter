@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.0
+
+With API capture on (`TESTCHIMP_ENABLE_API_CAPTURE`), **more request and response data is uploaded than before**, and secrets in it are now masked.
+
+- **Secrets are masked** before anything is attached or uploaded, in every captured call: JSON bodies (request and response), form fields, query parameters and token path segments. Names are matched by their words: any name with a secret word (password, secret, token, otp, pin, cvv, cookie, authorization, credential, signature, jwt and the like) or with api/private/access/secret key, session id, card number or client secret in it, plurals and run-together names like `confirmpassword` included, unless its last word only describes it (type, count, expiry, at, policy and the like). So `newPassword`, `tokenValue` and `x-api-key` are masked, and `tokenType`, `passwordPolicy` and `cookieConsent` are not. Also any JWT or `Bearer ` value. Field names and JSON types stay. Add names with `TESTCHIMP_API_COVERAGE_MASK_FIELDS`. A body that cannot be parsed is left out when it mentions a secret, and unread when it is over 64 KB; JSON and form bodies over 2 MB are left out too.
+- **Calls from pages the test opens are now captured**: popups (sign-in popups too), new tabs, and contexts, pages and browsers the test creates. Before, only the `page` fixture's page was counted. Your API coverage may rise after upgrading without any new tests. Third parties are included unless `TESTCHIMP_API_COVERAGE_URL_REGEX` narrows it. Pages of `beforeAll`, `afterAll`, worker fixtures and pages shared between tests are left out.
+- Report steps for `route.fulfill` on a captured page point at your test again, not at a file inside this package.
+
 ## 1.3.2
 
 Browser code coverage now includes pages that were missed. Your numbers may rise after upgrading without any new tests. API capture is unchanged.

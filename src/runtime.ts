@@ -29,6 +29,8 @@ import {
   isApiCoverageEnabled,
 } from './api-coverage/capture';
 import { extendWebApiRequestCapture } from './api-coverage/request-fixture';
+import { extendWebAddedPageCapture } from './api-coverage/added-pages-fixture';
+import { observeContext } from './api-coverage/added-pages';
 import {
   attachFlagCapture,
   attachFlagCapturePage,
@@ -98,6 +100,8 @@ function extendWebTrueCoveragePage(test: any): any {
       const apiCoverageEnabled = isApiCoverageEnabled();
       if (apiCoverageEnabled) {
         try {
+          // Its popups and tabs, also when the context was made before we watched for new ones.
+          observeContext(page.context());
           attachApiCoverageCapture(page, {
             urlRegex: buildApiCoverageUrlRegex(),
             // Same opt-in as isApiCoverageEnabled (TESTCHIMP_ENABLE_API_CAPTURE).
@@ -350,6 +354,7 @@ export function installTrueCoverage(test: any, options: InstallTestChimpOptions 
   if (uiFixture === 'page') {
     chain = extendWebTrueCoveragePage(chain);
     chain = extendWebApiRequestCapture(chain);
+    chain = extendWebAddedPageCapture(chain);
     chain = extendWebFlagCapture(chain);
     chain = extendWebTraceTagging(chain);
     chain = extendWebCodeCoverage(chain);

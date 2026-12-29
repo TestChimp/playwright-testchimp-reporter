@@ -111,6 +111,7 @@ Set these so the reporter can talk to TestChimp (env vars override programmatic 
 | `TESTCHIMP_COVERAGE_KEEP_RAW` | No | `1`/`true` keeps the run's raw coverage files (`.testchimp/coverage/raw/<batch>` under the folder Playwright runs from) after a successful upload, for debugging. By default they are deleted once the evidence is uploaded and the batch closed; they are always kept when the upload fails or a collector still needs them. Gitignore `**/.testchimp/coverage/` either way. |
 | `TESTCHIMP_COVERAGE_INCREMENTAL` | No | Browser coverage is converted after each test while the suite runs, so the end of the run only uploads. `0`/`false` converts everything at the end instead. |
 | `TESTCHIMP_API_COVERAGE_URL_REGEX` | No | Optional client-side URL allow-list regex (full URL). |
+| `TESTCHIMP_API_COVERAGE_MASK_FIELDS` | No | Extra field names to mask in captured calls, comma separated (see **Secrets are masked**). |
 | `TESTCHIMP_API_COVERAGE_BODY_TIMEOUT_MS` | No | Per-response body read timeout in ms (default **1500**). |
 | `TESTCHIMP_API_COVERAGE_DRAIN_TIMEOUT_MS` | No | Test teardown drain timeout in ms (default **5000**). |
 | `TESTCHIMP_RUM_AUTOMATION_SET_PREFIX` | No | Override set-URL prefix (default `testchimp-rum://truecoverage/v1/set?p=` + base64url JSON). |
@@ -128,15 +129,40 @@ If `TESTCHIMP_API_KEY` is missing, the reporter logs a warning and disables repo
 
 Captured calls:
 - `fetch` and XHR requests the browser page makes.
+- The same from pages the test opens itself: popups (sign-in popups too), new tabs, `browser.newPage()`, `browser.newContext()`, `chromium.launch()`, `launchPersistentContext()`, `connectOverCDP()` and pages made in a test-scoped fixture, `beforeEach` or `afterEach`.
 - The `request` fixture, in tests, fixtures and `beforeEach`/`afterEach`.
 - `page.request` and `context.request`.
 - Contexts the test creates with `playwright.request.newContext()` or the imported `request.newContext()`.
 
 Not captured:
 - Calls in `beforeAll` and `afterAll`, which belong to no single test.
+- Pages and contexts created in `beforeAll`, `afterAll` or a worker fixture, also when a test uses them, and a context kept from an earlier test. A context belongs to the test that created it.
+- On newer Playwright versions, contexts created in a fixture that sets its own `timeout`: such a fixture cannot be told from a worker fixture there.
+
+Telling a test's pages from those of worker fixtures and `beforeAll` relies on Playwright internals. If a Playwright version keeps them differently, no page the test opens is captured (only the `page` and `request` fixtures, as before 1.4.0), and one line per worker says why.
 - Other HTTP clients, such as axios, Node `fetch` and supertest.
 
-Calls made for test setup inside a test or `beforeEach` count too. Use `TESTCHIMP_API_COVERAGE_URL_REGEX` to narrow which calls are captured.
+Calls made for test setup inside a test or `beforeEach` count too. Third-party hosts (identity providers, payment pages, analytics) are included unless `TESTCHIMP_API_COVERAGE_URL_REGEX` narrows which calls are captured.
+
+Calls from pages the test opens are best effort: before such a page or context closes, and at the end of the test, the fixtures wait for response bodies still being read, at most 500 ms in one test (250 ms while code coverage is on, which shares that budget). A body that takes longer is left out. Up to 500 of these calls are kept per test.
+
+#### Secrets are masked
+
+Secrets are masked in your own test process, before anything is attached or uploaded. This is always on. It applies to request and response JSON bodies (at any depth and inside arrays), form fields, query parameters, and URL path segments that are tokens. Headers other than the content type are not captured, and multipart bodies are not captured.
+
+- **By name.** A name is split into words at camelCase, `_`, `-`, `.`, spaces and digits, ignoring case. It is masked when:
+  - any word is `password`, `passwd`, `pwd`, `passcode`, `passphrase`, `secret`, `token`, `otp`, `pin`, `cvv`, `cvc`, `cookie`, `authorization`, `credential`, `credentials`, `signature` or `jwt` (also written as one word: `apikey`, `sessionid`, `setcookie`, `accesstoken`, `refreshtoken`, `idtoken`, `authtoken`, `clientsecret`, `privatekey`, `cardnumber`): `newPassword`, `tokenValue`, `cookieHeader`;
+  - or two words in a row are `api key`, `private key`, `access key`, `secret key`, `session id`, `card number` or `client secret`: `x-api-key`, `apiKeyValue`;
+  - any of those with a trailing `s` counts too: `tokens`, `cookies`, `passwords`, `apiKeys`;
+  - or a word is `sid` (`connect.sid`), or the name is `card_no` or `creditCard`;
+  - or any word of the name ends in `password`, `passwd`, `passcode`, `passphrase`, `token`, `secret`, `cookie`, `apikey`, `secretkey`, `privatekey`, `accesskey`, `authorization`, `credential`, `signature`, `sessionid`, `sessid`, `cardnumber`, `creditcard`, `creditcardnumber` or `cardno`, with or without an `s`: `confirmpassword`, `x-csrftoken`, `JSESSIONID`. The short words (`pin`, `otp`, `cvv`, `cvc`, `jwt`, `sid`) do not count this way, so `spin` and `topt` are kept;
+  - unless the last word only describes it: `policy`, `rules`, `length`, `strength`, `hint`, `type`, `count`, `changed`, `at`, `expires`, `expiry`, `ttl`, `lifetime`, `required`, `enabled`, `reset`, `consent`, `format` or `kind`. A link often carries a token, so `passwordResetUrl` and `tokenUrl` are masked.
+  - In `user[password]` or `password[confirmation]` each bracketed part is read as a level of nesting.
+- **By value**, under any name: a value starting with `eyJ` (as a JWT does) or `Bearer ` is masked whole, and a JWT or `Bearer` token inside a longer JSON, form or query value is masked where it stands (also written `Bearer%20` or `Bearer+`). A value that gives a secret name a value (`password=x`, `user[password]=x`, `tokenValue: x`, also URL encoded) is masked whole; the whole name is judged by the rule above. JSON held in a string is parsed and masked like a body, three levels deep.
+- **Named beside the value**: in an object where `name`, `key`, `field`, `param`, `parameter`, `header` or `label` holds a secret name, `value`, `val`, `values`, `content`, `data` and `text` are masked, as in `[{"name":"Cookie","value":"***"}]`.
+- **Kept**: `tokenType`, `tokenExpiresAt`, `passwordPolicy`, `secretRotationEnabled`, `cookieConsent`, `passwordless`, `pinned`, `secretary`, `keyboard`, `monkey`.
+
+The name, its place and its JSON type stay, so schema coverage is not affected: a string becomes `***`, a number `0`, booleans and `null` stay, and under a secret name objects and arrays keep their shape with every value masked. A JSON body in which something is masked, or that repeats a name, is written out again, so spacing, repeated keys and the exact digits of very large numbers are not kept. A body that names a secret, carries `eyJ` or a bearer value is left out when it cannot be parsed (XML too). Any body over 64 KB that cannot be parsed, XML included, is left out unread, and so is any JSON or form body over 2 MB; the call itself is kept. A secret under another name, or one inside a longer string with no such word or token in front of it, is not found.
 
 ```bash
 export TESTCHIMP_API_KEY=your-api-key

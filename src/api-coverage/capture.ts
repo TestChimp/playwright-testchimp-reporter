@@ -16,7 +16,9 @@
  * Playwright does not expose this on Response, so route handlers registered after capture attaches
  * are instrumented in-process. Instrumentation is best-effort and must never alter route behavior.
  */
-import type { Page, Request, Route } from '@playwright/test';
+import * as vm from 'vm';
+import type { Page, Request, Response, Route } from '@playwright/test';
+import { isSecretValue, maskField, maskJson, maskPath, maskQueryParams, mentionsSecret } from './mask';
 
 /**
  * Legacy optional response/request header that still marks an interaction as MOCKED.
@@ -140,13 +142,18 @@ export function buildApiCoverageUrlRegex(): RegExp | null {
 }
 
 export const PAYLOAD_MAX = 65536;
+/** A larger body is left out unread: parsing and masking it would hold up the test. */
+const PARSE_MAX = 2 * 1024 * 1024;
 const BUFFER_KEY = '__testchimpApiCoverageBuffers';
 const PENDING_KEY = '__testchimpApiCoveragePending';
-const ROUTING_INSTRUMENTED = Symbol('testchimpApiCoverageRoutingInstrumented');
-const ROUTE_FULFILL_INSTRUMENTED = Symbol('testchimpApiCoverageRouteFulfillInstrumented');
+// Global symbols, so two installed copies of this package wrap once and agree on what was mocked.
+const ROUTING_INSTRUMENTED = Symbol.for('testchimp.apiCoverage.routing');
+const ROUTE_FULFILL_INSTRUMENTED = Symbol.for('testchimp.apiCoverage.fulfill');
+const FULFILLED = Symbol.for('testchimp.apiCoverage.fulfilled');
 
 /** Shared across pages in a worker so context-level routes can mark the owning page's request. */
-const fulfilledRequests = new WeakSet<object>();
+const fulfilledRequests: WeakSet<object> = ((globalThis as { [FULFILLED]?: WeakSet<object> })[FULFILLED] ??=
+  new WeakSet<object>());
 
 const SKIP_RESOURCE_TYPES = new Set([
   'image',
@@ -255,48 +262,69 @@ function isXmlContentType(ct: string | undefined): boolean {
   return c.includes('application/xml') || c.includes('text/xml') || c.includes('+xml');
 }
 
+/** Turns a body into a payload, with secrets masked. A body that cannot be masked is left out. */
 export function textToApiPayload(contentType: string | undefined, text: string | null | undefined): ApiPayload | undefined {
   if (!text) return undefined;
   if (isSkippableContentType(contentType)) {
     return { kind: ApiPayloadKind.OMITTED, contentType };
   }
-  if (isFormContentType(contentType)) {
-    const params = new URLSearchParams(text);
-    const formFields: Record<string, string> = {};
-    params.forEach((v, k) => {
-      formFields[k] = truncate(v) || '';
-    });
-    return {
-      kind: ApiPayloadKind.FORM_URLENCODED,
-      contentType,
-      formFields,
-    };
-  }
-  if (isXmlContentType(contentType)) {
-    return {
-      kind: ApiPayloadKind.XML,
-      contentType,
-      xmlBody: truncate(text),
-    };
-  }
-  if (isJsonContentType(contentType)) {
-    return {
-      kind: ApiPayloadKind.JSON,
-      contentType,
-      jsonBody: truncate(text),
-    };
-  }
-  // Best-effort: try JSON parse for unspecified types
   try {
-    JSON.parse(text);
-    return {
-      kind: ApiPayloadKind.JSON,
-      contentType,
-      jsonBody: truncate(text),
-    };
+    if (isFormContentType(contentType)) return formTextPayload(contentType, text);
+    if (isXmlContentType(contentType)) {
+      // There is no XML masking: a body that names a secret, or is too large to look through, is left out.
+      if (text.length > PAYLOAD_MAX || mentionsSecret(text)) return omittedPayload(contentType);
+      return { kind: ApiPayloadKind.XML, contentType, xmlBody: text };
+    }
+    return jsonTextPayload(contentType, text);
   } catch {
-    return undefined;
+    return omittedPayload(contentType);
   }
+}
+
+function omittedPayload(contentType: string | undefined): ApiPayload {
+  return { kind: ApiPayloadKind.OMITTED, contentType };
+}
+
+/** A JSON body, or one of unspecified type, which is kept only when it parses. */
+function jsonTextPayload(contentType: string | undefined, text: string): ApiPayload | undefined {
+  const isJson = isJsonContentType(contentType);
+  if (text.length > PARSE_MAX) return isJson ? omittedPayload(contentType) : undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    if (!isJson) return undefined;
+    if (text.length > PAYLOAD_MAX || mentionsSecret(text)) return omittedPayload(contentType);
+    return { kind: ApiPayloadKind.JSON, contentType, jsonBody: text };
+  }
+  return { kind: ApiPayloadKind.JSON, contentType, jsonBody: truncate(maskJson(text, parsed)) };
+}
+
+function formTextPayload(contentType: string | undefined, text: string): ApiPayload {
+  if (text.length > PARSE_MAX) return omittedPayload(contentType);
+  const fields = [...new URLSearchParams(text)];
+  // JSON, XML or a bare token sent under a form content type would end up in the field names.
+  const notAForm = /^\s*[[{<]/.test(text) || fields.some(([name]) => isSecretValue(name));
+  if (notAForm && (text.length > PAYLOAD_MAX || mentionsSecret(text))) return omittedPayload(contentType);
+  return formFieldsPayload(contentType, fields);
+}
+
+/** Masks and cuts form fields. A cut field that still mentions a secret leaves the whole body out. */
+export function formFieldsPayload(contentType: string | undefined, fields: [string, string][]): ApiPayload {
+  const formFields: Record<string, string> = {};
+  for (const [name, value] of fields) {
+    const masked = maskField(name, value);
+    const kept = truncate(masked) || '';
+    // Only what is sent needs looking through.
+    if (masked.length > PAYLOAD_MAX && mentionsSecret(kept)) return omittedPayload(contentType);
+    formFields[name] = kept;
+  }
+  return { kind: ApiPayloadKind.FORM_URLENCODED, contentType, formFields };
+}
+
+/** The endpoint and query of a captured call, with tokens masked. */
+export function maskedTarget(url: string): { endpoint: string; queryParams?: Record<string, string> } {
+  return { endpoint: maskPath(stripPath(url)), queryParams: maskQueryParams(parseQueryParams(url)) };
 }
 
 async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
@@ -410,30 +438,15 @@ function instrumentRouteFulfill(route: Route): void {
     if (augmented[ROUTE_FULFILL_INSTRUMENTED]) return;
 
     const originalFulfill = route.fulfill.bind(route);
-    const instrumentedFulfill: Route['fulfill'] = (options) => {
-      const request = markFulfilledRequest(route);
-      try {
-        const result = originalFulfill(options);
-        if (!request) return result;
-        // Normalize thenables so a non-Promise return cannot throw TypeError into the test.
-        return Promise.resolve(result).catch((error) => {
-          fulfilledRequests.delete(request);
-          throw error;
-        });
-      } catch (error) {
-        if (request) fulfilledRequests.delete(request);
-        throw error;
-      }
-    };
+    const instrumentedFulfill = getForwards().fulfill(
+      originalFulfill,
+      () => markFulfilledRequest(route),
+      (request: object) => fulfilledRequests.delete(request),
+    ) as Route['fulfill'];
 
     const clearAndForward =
-      <M extends 'continue' | 'fallback' | 'abort'>(methodName: M): Route[M] => {
-        const original = route[methodName].bind(route) as Route[M];
-        return ((...args: Parameters<Route[M]>) => {
-          clearFulfilledRequest(route);
-          return (original as (...a: Parameters<Route[M]>) => ReturnType<Route[M]>)(...args);
-        }) as Route[M];
-      };
+      <M extends 'continue' | 'fallback' | 'abort'>(methodName: M): Route[M] =>
+        getForwards().clear(route[methodName].bind(route), () => clearFulfilledRequest(route)) as Route[M];
 
     replaced.push({ name: 'fulfill', descriptor: replaceRouteMethod(route, 'fulfill', instrumentedFulfill) });
     for (const methodName of ['continue', 'fallback', 'abort'] as const) {
@@ -461,11 +474,55 @@ function instrumentRouteFulfill(route: Route): void {
   }
 }
 
+// Playwright ignores `node:` frames when it finds the caller of an API step, so a `route` step keeps pointing
+// at the user's line.
+type Forward = (original: unknown, map: unknown) => unknown;
+type Forwards = {
+  route: Forward;
+  unroute: Forward;
+  fulfill: (original: unknown, mark: unknown, forget: unknown) => unknown;
+  clear: (original: unknown, clear: unknown) => unknown;
+};
+let forwards: Forwards | undefined;
+
+function getForwards(): Forwards {
+  return (forwards ??= vm.runInThisContext(
+    `({
+      route: (original, wrap) => async function route(url, handler, options) {
+        return original(url, wrap(handler), options);
+      },
+      unroute: (original, wrapped) => async function unroute(url, handler) {
+        return handler ? original(url, wrapped(handler)) : original(url);
+      },
+      // A thenable is turned into a Promise so that it cannot throw a TypeError into the test.
+      fulfill: (original, mark, forget) => function fulfill(options) {
+        const request = mark();
+        try {
+          const result = original(options);
+          if (!request) return result;
+          return Promise.resolve(result).catch((error) => {
+            forget(request);
+            throw error;
+          });
+        } catch (error) {
+          if (request) forget(request);
+          throw error;
+        }
+      },
+      clear: (original, clear) => function (...args) {
+        clear();
+        return original(...args);
+      },
+    })`,
+    { filename: 'node:testchimp/api-routes' },
+  ) as Forwards);
+}
+
 /**
  * Wrap subsequently registered route handlers while preserving `unroute(url, handler)` identity.
  * Install failures are deliberately ignored: missing mocked coverage is preferable to test impact.
  */
-function instrumentRoutingTarget(target: RoutingTarget): void {
+export function instrumentRoutingTarget(target: RoutingTarget): void {
   const routeDescriptor = Object.getOwnPropertyDescriptor(target, 'route');
   const unrouteDescriptor = Object.getOwnPropertyDescriptor(target, 'unroute');
   let routeReplaced = false;
@@ -480,7 +537,7 @@ function instrumentRoutingTarget(target: RoutingTarget): void {
       Parameters<Page['route']>[1]
     >();
 
-    const instrumentedRoute: Page['route'] = async (url, handler, options) => {
+    const instrumentedRoute = getForwards().route(originalRoute, (handler: Parameters<Page['route']>[1]) => {
       let wrappedHandler = wrappedHandlers.get(handler);
       if (!wrappedHandler) {
         wrappedHandler = (route, request) => {
@@ -489,13 +546,13 @@ function instrumentRoutingTarget(target: RoutingTarget): void {
         };
         wrappedHandlers.set(handler, wrappedHandler);
       }
-      return originalRoute(url, wrappedHandler, options);
-    };
+      return wrappedHandler;
+    });
 
-    const instrumentedUnroute: Page['unroute'] = async (url, handler) => {
-      if (!handler) return originalUnroute(url);
-      return originalUnroute(url, wrappedHandlers.get(handler) ?? handler);
-    };
+    const instrumentedUnroute = getForwards().unroute(
+      originalUnroute,
+      (handler: Parameters<Page['route']>[1]) => wrappedHandlers.get(handler) ?? handler,
+    );
 
     Object.defineProperty(target, 'route', {
       configurable: true,
@@ -571,64 +628,75 @@ export function attachApiCoverageCapture(
   });
 
   page.on('response', (response) => {
-    const work = (async () => {
-      try {
-        const req = response.request();
-        const url = req.url();
-        if (regex && !regex.test(url)) return;
-        const resourceType = req.resourceType();
-        if (shouldSkipResourceType(resourceType)) {
-          return;
-        }
-        const status = response.status();
-        const startedAtMillis = starts.get(req as object) ?? Date.now();
-        const rt = Math.max(0, Date.now() - startedAtMillis);
-        const reqCt = req.headers()['content-type'];
-        const resCt = response.headers()['content-type'];
-        // Consume the marker: each Playwright Request has at most one response.
-        // Legacy header remains a supported opt-in for pre-instrumentation handlers.
-        const mocked =
-          fulfilledRequests.delete(req as object) || hasLegacyMockedHeader(req, response);
-
-        let requestPayload: ApiPayload | undefined;
-        if (capturePayloads) {
-          try {
-            const post = req.postData();
-            if (post) {
-              requestPayload = textToApiPayload(reqCt, post);
-            }
-          } catch {
-            /* ignore */
-          }
-        }
-
-        let responsePayload: ApiPayload | undefined;
-        if (capturePayloads && !shouldSkipBodyForStatus(status) && !isSkippableContentType(resCt)) {
-          responsePayload = await bodyToApiPayload(resCt, () => response.text(), bodyTimeoutMs);
-        } else if (capturePayloads && isSkippableContentType(resCt)) {
-          responsePayload = { kind: ApiPayloadKind.OMITTED, contentType: resCt };
-        }
-
-        pushInteraction(page, {
-          endpoint: stripPath(url),
-          httpMethod: req.method(),
-          responseCode: status,
-          requestPayload,
-          responsePayload,
-          queryParams: parseQueryParams(url),
-          responseTimeMs: rt,
-          startedAtMillis,
-          testMode: ApiOperationTestMode.AUTOMATION,
-          interactionType: mocked ? ApiOperationInteractionType.MOCKED : ApiOperationInteractionType.REAL,
-        });
-      } catch {
-        /* ignore — capture must never throw into the test */
-      }
-    })();
+    const req = response.request();
+    const work = interactionFromResponse(response, starts.get(req as object), {
+      urlRegex: regex,
+      capturePayloads,
+      bodyTimeoutMs,
+    }).then((interaction) => {
+      if (interaction) pushInteraction(page, interaction);
+    });
     const pending = getPending(page);
     pending.add(work);
     void work.finally(() => pending.delete(work));
   });
+}
+
+/** The interaction for a browser response, or undefined when the call is not captured. Never rejects. */
+export async function interactionFromResponse(
+  response: Response,
+  startedAt: number | undefined,
+  opts: { urlRegex: RegExp | null; capturePayloads: boolean; bodyTimeoutMs: number }
+): Promise<ApiOperationInteractionPayload | undefined> {
+  const { urlRegex, capturePayloads, bodyTimeoutMs } = opts;
+  try {
+    const req: Request = response.request();
+    const url = req.url();
+    if (urlRegex && !urlRegex.test(url)) return undefined;
+    if (shouldSkipResourceType(req.resourceType())) return undefined;
+    const status = response.status();
+    const startedAtMillis = startedAt ?? Date.now();
+    const rt = Math.max(0, Date.now() - startedAtMillis);
+    const reqCt = req.headers()['content-type'];
+    const resCt = response.headers()['content-type'];
+    // Consume the marker: each Playwright Request has at most one response.
+    // Legacy header remains a supported opt-in for pre-instrumentation handlers.
+    const mocked = fulfilledRequests.delete(req as object) || hasLegacyMockedHeader(req, response);
+
+    let requestPayload: ApiPayload | undefined;
+    if (capturePayloads) {
+      try {
+        const post = req.postData();
+        if (post) {
+          requestPayload = textToApiPayload(reqCt, post);
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+
+    let responsePayload: ApiPayload | undefined;
+    if (capturePayloads && !shouldSkipBodyForStatus(status) && !isSkippableContentType(resCt)) {
+      responsePayload = await bodyToApiPayload(resCt, () => response.text(), bodyTimeoutMs);
+    } else if (capturePayloads && isSkippableContentType(resCt)) {
+      responsePayload = { kind: ApiPayloadKind.OMITTED, contentType: resCt };
+    }
+
+    return {
+      ...maskedTarget(url),
+      httpMethod: req.method(),
+      responseCode: status,
+      requestPayload,
+      responsePayload,
+      responseTimeMs: rt,
+      startedAtMillis,
+      testMode: ApiOperationTestMode.AUTOMATION,
+      interactionType: mocked ? ApiOperationInteractionType.MOCKED : ApiOperationInteractionType.REAL,
+    };
+  } catch {
+    // Capture must never throw into the test.
+    return undefined;
+  }
 }
 
 /**

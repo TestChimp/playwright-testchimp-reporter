@@ -29,6 +29,7 @@ class DumpReporter {
     this.tests.push({
       title: test.title,
       status: result.status,
+      duration: result.duration,
       attachments: result.attachments.filter((a) => a.name === 'testchimp-api-coverage').map(bodyOf),
       observed: seen ? bodyOf(seen) : undefined,
       steps: collectSteps(result.steps, []),

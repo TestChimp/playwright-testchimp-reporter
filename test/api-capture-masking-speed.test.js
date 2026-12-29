@@ -23,6 +23,9 @@ const BODIES = {
   'deeply nested JSON': (n) => `[${Array(Math.ceil(n / 600)).fill(nested(100)).join(',')}]`,
   'one very deep nest': (n) => nested(Math.ceil(n / 6)),
   'many records': records,
+  'tokens inside a string': (n) => JSON.stringify({ note: fill('x Bearer y eyJ.a.b ', n) }),
+  'starts of tokens with no token': (n) => JSON.stringify({ note: `x ${fill('Bearer  eyJ.. ', n)}` }),
+  'many colons and quotes': (n) => JSON.stringify({ note: fill(':"\\', n) }),
 };
 
 /** The best of three, so that another process taking the CPU does not fail the test. */

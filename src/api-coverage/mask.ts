@@ -12,11 +12,11 @@ const SECRET_WORDS = new Set([
   'password', 'passwd', 'pwd', 'passcode', 'passphrase', 'secret', 'token', 'otp', 'pin', 'cvv', 'cvc', 'cookie',
   'authorization', 'credential', 'credentials', 'signature', 'jwt',
   'apikey', 'sessionid', 'setcookie', 'accesstoken', 'refreshtoken', 'idtoken', 'authtoken', 'clientsecret',
-  'privatekey', 'cardnumber',
+  'privatekey', 'cardnumber', 'creditcard', 'creditcardnumber', 'cardno',
 ]);
 /** or two words in a row are one of these, */
 const SECRET_PAIRS = new Set([
-  'api key', 'private key', 'access key', 'secret key', 'session id', 'card number', 'client secret',
+  'api key', 'private key', 'access key', 'secret key', 'session id', 'card number', 'client secret', 'credit card', 'card no',
 ]);
 /** unless its last word is one of these: such a name is about a secret and does not hold one. */
 const DESCRIBING = new Set([
@@ -30,7 +30,8 @@ const DESCRIBING = new Set([
  */
 const WORD_ENDINGS = [
   'password', 'passwd', 'passcode', 'passphrase', 'token', 'secret', 'cookie', 'apikey', 'secretkey', 'privatekey',
-  'accesskey', 'authorization', 'credential', 'signature', 'sessionid', 'sessid',
+  'accesskey', 'authorization', 'credential', 'signature', 'sessionid', 'sessid', 'cardnumber', 'creditcard',
+  'creditcardnumber', 'cardno',
 ];
 
 /** The word, or what it is the plural of, when that is in the set. */
@@ -49,11 +50,13 @@ function wordsOf(name: string): string[] {
 function isBuiltInSecret(name: string): boolean {
   const words = wordsOf(name);
   const whole = words.join('');
-  // The whole name run together is for names like `p_w_d`; `sid` counts only as the whole name.
-  if (listed(SECRET_WORDS, whole) || whole === 'sid') return true;
+  // The whole name run together is for names like `p_w_d` and `card_no`.
+  if (listed(SECRET_WORDS, whole)) return true;
   if (DESCRIBING.has(words[words.length - 1] ?? '')) return false;
   return words.some(
     (word, i) =>
+      // Not in the list: its plural, and its use as an ending, would take in too much.
+      word === 'sid' ||
       listed(SECRET_WORDS, word) ||
       listed(SECRET_PAIRS, `${word} ${words[i + 1]}`) ||
       WORD_ENDINGS.some((end) => word.endsWith(end) || word.endsWith(`${end}s`)),
@@ -77,27 +80,75 @@ function isSecretName(name: string, extra: Set<string>): boolean {
   );
 }
 
-/** Longer values are not tested in full: one that starts like a secret is masked. */
-const VALUE_MAX = 16_384;
-
-/** A JWT (or the longer encrypted form), or a bearer credential. */
+/** A value that starts as a bearer credential or a JWT, whole or cut. */
 export function isSecretValue(value: string): boolean {
-  if (value.length > VALUE_MAX) return /^\s{0,64}(bearer\s|eyJ)/i.test(value);
-  return /^\s*bearer\s/i.test(value) || /^\s*eyJ[\w-]*\.[\w-]+\.[\w-]*(\.[\w-]*){0,2}\s*$/.test(value);
+  return /^\s*(?:[Bb][Ee][Aa][Rr][Ee][Rr]\s|eyJ)/.test(value);
 }
 
-/** A JWT anywhere in a text. Each run is looked at once: one regex for the whole shape backtracks. */
-function carriesJwt(text: string): boolean {
-  return (text.match(/[\w.-]+/g) ?? []).some((run) => {
-    const parts = run.split('.');
-    return parts.some((part, i) => i + 2 < parts.length && parts[i + 1] !== '' && part.includes('eyJ'));
-  });
+const TOKEN_CHAR = /[\w.~+/=-]/;
+const JWT_CHAR = /[\w.-]/;
+
+function endOfRun(text: string, from: number, char: RegExp): number {
+  let end = from;
+  while (end < text.length && char.test(text[end]!)) end += 1;
+  return end;
+}
+
+/** Replaces the ranges, given in order, with the mask. */
+function maskRanges(text: string, ranges: [number, number][]): string {
+  if (!ranges.length) return text;
+  let out = '';
+  let copied = 0;
+  for (const [start, end] of ranges) {
+    out += text.slice(copied, start) + MASK;
+    copied = end;
+  }
+  return out + text.slice(copied);
+}
+
+function maskBearers(text: string): string {
+  const ranges: [number, number][] = [];
+  const lower = /bearer /i.test(text) ? text.replace(/[A-Z]/g, (c) => c.toLowerCase()) : '';
+  for (let at = lower.indexOf('bearer '); at >= 0; ) {
+    let start = at + 7;
+    while (text[start] === ' ') start += 1;
+    const end = endOfRun(text, start, TOKEN_CHAR);
+    if (end > start) ranges.push([start, end]);
+    at = lower.indexOf('bearer ', Math.max(end, start));
+  }
+  return maskRanges(text, ranges);
+}
+
+/** Each run is looked at once: one regex for the whole shape of a JWT backtracks. */
+function maskJwts(text: string): string {
+  const ranges: [number, number][] = [];
+  for (let at = text.indexOf('eyJ'); at >= 0; ) {
+    const end = endOfRun(text, at, JWT_CHAR);
+    const parts = text.slice(at, end).split('.');
+    let offset = at;
+    for (let i = 0; i + 2 < parts.length; i += 1) {
+      const start = parts[i]!.indexOf('eyJ');
+      if (start >= 0 && parts[i + 1] !== '') {
+        ranges.push([offset + start, end]);
+        break;
+      }
+      offset += parts[i]!.length + 1;
+    }
+    at = text.indexOf('eyJ', end);
+  }
+  return maskRanges(text, ranges);
+}
+
+/** The whole value when it starts like a secret, otherwise the tokens inside it. */
+function maskValue(value: string): string {
+  return isSecretValue(value) ? MASK : maskJwts(maskBearers(value));
 }
 
 /** For text we cannot take apart: whether it names a secret, or carries a JWT or bearer credential anywhere. */
 export function mentionsSecret(text: string): boolean {
   const plain = text.replace(/\\u([0-9a-fA-F]{4})|%([0-9a-fA-F]{2})/g, (_m, u, p) => String.fromCharCode(parseInt(u ?? p, 16)));
-  if (carriesJwt(plain) || /\bbearer\s+[\w.~+/=-]{4}/i.test(plain)) return true;
+  // Any `eyJ`: a token in a body we cannot take apart may be cut.
+  if (plain.includes('eyJ') || /\bbearer\s+[\w.~+/=-]/i.test(plain)) return true;
   const isSecret = secretNames();
   const word = /[A-Za-z][\w-]*/g;
   let previous = '';
@@ -124,26 +175,39 @@ function secretNames(): (name: string) => boolean {
   };
 }
 
+/** How many `name: value` pairs the text of a valid JSON body has. More than were parsed: a name is repeated. */
+function pairsIn(text: string): number {
+  let pairs = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === ':') pairs += 1;
+    else if (text[i] === '"') for (i += 1; i < text.length && text[i] !== '"'; i += 1) if (text[i] === '\\') i += 1;
+  }
+  return pairs;
+}
+
 /**
- * Masks a parsed body, in place. When nothing is masked the text is kept as it was; otherwise the body is written
- * out again. Walks with its own stack, so that nesting cannot overflow here; a body too deep to write out throws,
+ * Masks a parsed body, in place. When nothing is masked and no name is repeated (parsing hides all but the last
+ * value) the text is kept as it was; otherwise the body is written out again. Walks with its own stack, so that nesting cannot overflow here; a body too deep to write out throws,
  * and is left out.
  */
 export function maskJson(text: string, parsed: unknown): string {
   const isSecret = secretNames();
   const root = [parsed];
   let masked = false;
+  let pairs = 0;
   const stack: [Record<string, unknown>, boolean][] = [[root as unknown as Record<string, unknown>, false]];
   while (stack.length) {
     const [node, secret] = stack.pop()!;
     const named = !Array.isArray(node);
-    for (const key of Object.keys(node)) {
+    const keys = Object.keys(node);
+    if (named) pairs += keys.length;
+    for (const key of keys) {
       const under = secret || (named && isSecret(key));
       const value = node[key];
       if (value && typeof value === 'object') stack.push([value as Record<string, unknown>, under]);
       else {
         let mask = value;
-        if (typeof value === 'string') mask = under || isSecretValue(value) ? MASK : value;
+        if (typeof value === 'string') mask = under ? MASK : maskValue(value);
         else if (under && typeof value === 'number') mask = 0;
         if (mask !== value) {
           node[key] = mask;
@@ -152,12 +216,12 @@ export function maskJson(text: string, parsed: unknown): string {
       }
     }
   }
-  return masked ? JSON.stringify(root[0]) : text;
+  return masked || pairsIn(text) !== pairs ? JSON.stringify(root[0]) : text;
 }
 
 /** One named value from a form or a query string. */
 export function maskField(name: string, value: string): string {
-  return isSecretName(name, extraNames()) || isSecretValue(value) ? MASK : value;
+  return isSecretName(name, extraNames()) ? MASK : maskValue(value);
 }
 
 export function maskQueryParams(params: Record<string, string> | undefined): Record<string, string> | undefined {

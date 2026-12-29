@@ -71,7 +71,7 @@ describe('masking JSON bodies', () => {
   });
 
   it('keeps the bytes of a body in which nothing is masked', () => {
-    for (const text of ['{ "id": 12345678901234567890, "price": 1.50, "a":1,"a":2 }', '[ 1.0 ]', ' {"password" : null} ']) {
+    for (const text of ['{ "id": 12345678901234567890, "price": 1.50, "a":{"a":":\\""} }', '[ 1.0 ]', ' {"password" : null} ']) {
       assert.equal(textToApiPayload(JSON_CT, text).jsonBody, text);
       assert.equal(textToApiPayload(undefined, text).jsonBody, text);
     }
@@ -119,6 +119,8 @@ const MASKED = [
   'proxyauthorization', 'awscredential', 'hubsignature', 'usersessionid', 'JSESSIONID', 'PHPSESSID',
   // The same for each word of a name.
   'x-csrftoken', 'X-XSRF-TOKEN', 'X-CSRFToken', 'my_authtoken', 'x-userpassword', 'app.sharedsecrets',
+  'connect.sid', 'user_sid', 'creditcard', 'creditcardnumber', 'newcardnumber', 'cardno', 'card_no', 'cardNo',
+  'credit_card', 'userCreditCard',
   'passwordResetUrl', 'tokenUrl', 'token_endpoint', 'secretEndpoint',
 ];
 const KEPT = [
@@ -315,5 +317,46 @@ describe('every captured call', () => {
       originals.forEach(([k, f]) => (console[k] = f));
     }
     assert.deepEqual(lines, []);
+  });
+});
+
+describe('secrets the re-review found', () => {
+  const sent = (text) => textToApiPayload(JSON_CT, text).jsonBody;
+
+  it('are not sent in an earlier copy of a repeated key', () => {
+    assert.equal(sent('{"token":"LEAK","token":null}'), '{"token":null}');
+    assert.equal(sent('{"a":{"password":"LEAK"},"a":1}'), '{"a":1}');
+    assert.equal(sent('[{"b": {"x":"LEAK", "\\u0078":2}}]'), '[{"b":{"x":2}}]');
+  });
+
+  it('are masked inside a longer string, whatever the body size', () => {
+    const value = {
+      url: `https://x.test/?t=${FAKE_JWT}&n=1`,
+      curl: "curl -H 'Authorization: Bearer x' https://x.test",
+      both: `sent bearer ${FAKE_JWT}, then ${FAKE_JWT}`,
+      after: `x eyJx..${FAKE_JWT}`,
+    };
+    const masked = {
+      url: 'https://x.test/?t=***&n=1',
+      curl: "curl -H 'Authorization: Bearer ***' https://x.test",
+      both: 'sent bearer ***, then ***',
+      after: 'x eyJx..***',
+    };
+    assert.deepEqual(json(value), masked);
+    const large = sent(JSON.stringify({ ...value, big: 'a'.repeat(PAYLOAD_MAX) }));
+    assert.ok(large.startsWith(JSON.stringify(masked).slice(0, -1)), large.slice(0, 300));
+    const form = textToApiPayload(FORM_CT, new URLSearchParams(value).toString());
+    assert.deepEqual(form.formFields, masked);
+    assert.equal(maskedTarget(`https://x.test/a?next=${encodeURIComponent(value.url)}`).queryParams.next, masked.url);
+  });
+
+  it('are masked in a value that is cut', () => {
+    const pad = 'a '.repeat(PAYLOAD_MAX / 2 - 10);
+    const form = textToApiPayload(FORM_CT, new URLSearchParams({ note: pad + FAKE_JWT, b: 'eyJjdXQ', c: 'Bearer' + ' cut' }).toString());
+    assert.doesNotMatch(JSON.stringify(form), /eyJ|cut/);
+    const long = textToApiPayload(FORM_CT, `password=${'fake'.repeat(PAYLOAD_MAX)}`);
+    assert.equal(long.formFields.password, '***');
+    assert.deepEqual(json({ a: 'eyJjdXQ', b: 'eyJjdXQub2Zm.eyJ', c: 'Bearer cut' }), { a: '***', b: '***', c: '***' });
+    for (const text of ['{"data":"eyJjdXQ', '{"data":"Bearer x']) omitted(textToApiPayload(JSON_CT, text), JSON_CT);
   });
 });

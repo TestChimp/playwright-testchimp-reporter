@@ -9,14 +9,13 @@ import {
   ApiOperationInteractionType,
   ApiOperationTestMode,
   ApiPayloadKind,
-  PAYLOAD_MAX,
   TESTCHIMP_MOCKED_HEADER,
   bodyToApiPayload,
+  formFieldsPayload,
   isSkippableContentType,
-  parseQueryParams,
+  maskedTarget,
   resolveApiCoverageBodyTimeoutMs,
   shouldSkipBodyForStatus,
-  stripPath,
   textToApiPayload,
   type ApiOperationInteraction,
   type ApiPayload,
@@ -57,10 +56,6 @@ function requestedUrlOf(call: ApiCall): string | undefined {
   return requestOf(call.urlOrRequest)?.url?.();
 }
 
-function cut(s: string): string {
-  return s.length <= PAYLOAD_MAX ? s : s.slice(0, PAYLOAD_MAX);
-}
-
 function isTextContentType(ct: string | undefined): boolean {
   if (!ct) return false;
   const c = ct.toLowerCase();
@@ -81,21 +76,17 @@ function omitted(contentType: string | undefined): ApiPayload {
 
 function formPayload(form: unknown, contentType: string | undefined): ApiPayload | undefined {
   if (!form || typeof form !== 'object') return undefined;
-  const formFields: Record<string, string> = {};
+  const fields: [string, string][] = [];
   const add = (name: string, value: unknown) => {
     if (value !== null && typeof value === 'object') return;
-    formFields[name] = cut(String(value));
+    fields.push([name, String(value)]);
   };
   if (typeof FormData !== 'undefined' && form instanceof FormData) {
     form.forEach((value, name) => add(name, value));
   } else {
     for (const [name, value] of Object.entries(form as Record<string, unknown>)) add(name, value);
   }
-  return {
-    kind: ApiPayloadKind.FORM_URLENCODED,
-    contentType: contentType || 'application/x-www-form-urlencoded',
-    formFields,
-  };
+  return formFieldsPayload(contentType || 'application/x-www-form-urlencoded', fields);
 }
 
 export function buildRequestPayload(call: ApiCall): ApiPayload | undefined {
@@ -114,7 +105,9 @@ export function buildRequestPayload(call: ApiCall): ApiPayload | undefined {
     if (typeof data === 'object' || typeof data === 'number' || typeof data === 'boolean') {
       const json = JSON.stringify(data);
       if (json === undefined) return undefined;
-      return { kind: ApiPayloadKind.JSON, contentType: contentType || 'application/json', jsonBody: cut(json) };
+      // Sent as JSON whatever the header says, so it is masked as JSON.
+      const payload = textToApiPayload('application/json', json);
+      return payload && { ...payload, contentType: contentType || 'application/json' };
     }
     return undefined;
   }
@@ -253,12 +246,11 @@ export class ApiRequestRecorder {
 
     if (this.finished) return;
     this.interactions.push({
-      endpoint: stripPath(url),
+      ...maskedTarget(url),
       httpMethod: method,
       responseCode: status,
       requestPayload,
       responsePayload,
-      queryParams: parseQueryParams(url),
       responseTimeMs,
       startedAtMillis: call.startedAtMillis,
       testMode: ApiOperationTestMode.AUTOMATION,

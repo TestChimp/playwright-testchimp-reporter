@@ -17,6 +17,7 @@
  * are instrumented in-process. Instrumentation is best-effort and must never alter route behavior.
  */
 import type { Page, Request, Route } from '@playwright/test';
+import { isSecretValue, maskField, maskJson, maskPath, maskQueryParams, mentionsSecret } from './mask';
 
 /**
  * Legacy optional response/request header that still marks an interaction as MOCKED.
@@ -255,48 +256,72 @@ function isXmlContentType(ct: string | undefined): boolean {
   return c.includes('application/xml') || c.includes('text/xml') || c.includes('+xml');
 }
 
+/** Turns a body into a payload, with secrets masked. A body that cannot be masked is left out. */
 export function textToApiPayload(contentType: string | undefined, text: string | null | undefined): ApiPayload | undefined {
   if (!text) return undefined;
   if (isSkippableContentType(contentType)) {
     return { kind: ApiPayloadKind.OMITTED, contentType };
   }
-  if (isFormContentType(contentType)) {
-    const params = new URLSearchParams(text);
-    const formFields: Record<string, string> = {};
-    params.forEach((v, k) => {
-      formFields[k] = truncate(v) || '';
-    });
-    return {
-      kind: ApiPayloadKind.FORM_URLENCODED,
-      contentType,
-      formFields,
-    };
+  try {
+    if (isFormContentType(contentType)) return formTextPayload(contentType, text);
+    if (isXmlContentType(contentType)) {
+      // There is no XML masking: a body that names a secret is left out.
+      if (mentionsSecret(text)) return omittedPayload(contentType);
+      return { kind: ApiPayloadKind.XML, contentType, xmlBody: truncate(text) };
+    }
+    return jsonTextPayload(contentType, text);
+  } catch {
+    return omittedPayload(contentType);
   }
-  if (isXmlContentType(contentType)) {
-    return {
-      kind: ApiPayloadKind.XML,
-      contentType,
-      xmlBody: truncate(text),
-    };
-  }
-  if (isJsonContentType(contentType)) {
-    return {
-      kind: ApiPayloadKind.JSON,
-      contentType,
-      jsonBody: truncate(text),
-    };
-  }
-  // Best-effort: try JSON parse for unspecified types
+}
+
+function omittedPayload(contentType: string | undefined): ApiPayload {
+  return { kind: ApiPayloadKind.OMITTED, contentType };
+}
+
+function parses(text: string): boolean {
   try {
     JSON.parse(text);
-    return {
-      kind: ApiPayloadKind.JSON,
-      contentType,
-      jsonBody: truncate(text),
-    };
+    return true;
   } catch {
-    return undefined;
+    return false;
   }
+}
+
+/** A JSON body, or one of unspecified type, which is kept only when it parses. */
+function jsonTextPayload(contentType: string | undefined, text: string): ApiPayload | undefined {
+  const cut = text.length > PAYLOAD_MAX;
+  const valid = parses(text);
+  if (!valid && !isJsonContentType(contentType)) return undefined;
+  let jsonBody: string | undefined;
+  if (valid && !cut) jsonBody = maskJson(text);
+  else if (mentionsSecret(text)) return omittedPayload(contentType);
+  else jsonBody = truncate(text);
+  return { kind: ApiPayloadKind.JSON, contentType, jsonBody };
+}
+
+function formTextPayload(contentType: string | undefined, text: string): ApiPayload {
+  const fields = [...new URLSearchParams(text)];
+  // JSON, XML or a bare token sent under a form content type would end up in the field names.
+  const notAForm = /^\s*[[{<]/.test(text) || fields.some(([name]) => isSecretValue(name));
+  if (notAForm && mentionsSecret(text)) return omittedPayload(contentType);
+  return formFieldsPayload(contentType, fields);
+}
+
+/** Masks and cuts form fields. A cut field that still mentions a secret leaves the whole body out. */
+export function formFieldsPayload(contentType: string | undefined, fields: [string, string][]): ApiPayload {
+  const formFields: Record<string, string> = {};
+  for (const [name, value] of fields) {
+    const masked = maskField(name, value);
+    if (masked.length > PAYLOAD_MAX && mentionsSecret(masked)) return omittedPayload(contentType);
+    formFields[name] = truncate(masked) || '';
+  }
+  return { kind: ApiPayloadKind.FORM_URLENCODED, contentType, formFields };
+}
+
+/** The endpoint and query of a captured call, with tokens masked. */
+export function maskedTarget(url: string): { endpoint: string; queryParams?: Record<string, string> } {
+  return { endpoint: maskPath(stripPath(url)), queryParams: maskQueryParams(parseQueryParams(url)) };
 }
 
 async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
@@ -610,12 +635,11 @@ export function attachApiCoverageCapture(
         }
 
         pushInteraction(page, {
-          endpoint: stripPath(url),
+          ...maskedTarget(url),
           httpMethod: req.method(),
           responseCode: status,
           requestPayload,
           responsePayload,
-          queryParams: parseQueryParams(url),
           responseTimeMs: rt,
           startedAtMillis,
           testMode: ApiOperationTestMode.AUTOMATION,

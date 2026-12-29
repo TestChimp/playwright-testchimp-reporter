@@ -1,0 +1,238 @@
+/** Secrets are masked before anything is attached or uploaded. Every value here is made up. */
+const { describe, it, afterEach } = require('node:test');
+const assert = require('node:assert/strict');
+const {
+  textToApiPayload,
+  attachApiCoverageCapture,
+  drainApiCoverageInteractions,
+  PAYLOAD_MAX,
+} = require('../dist/api-coverage/capture');
+const { ApiRequestRecorder, buildRequestPayload } = require('../dist/api-coverage/request-capture');
+
+const JSON_CT = 'application/json';
+const FORM_CT = 'application/x-www-form-urlencoded';
+const FAKE_JWT = 'eyJmYWtlIjoxfQ.eyJmYWtlIjoyfQ.ZmFrZXNpZw';
+const json = (value) => JSON.parse(textToApiPayload(JSON_CT, JSON.stringify(value)).jsonBody);
+const omitted = (payload, contentType) => assert.deepEqual(payload, { kind: 'OMITTED', contentType });
+
+/** What schema coverage can see: every field path with its JSON type. */
+function shape(value, at = '$', out = []) {
+  const type = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
+  out.push(`${at}:${type}`);
+  if (type === 'array') value.forEach((v, i) => shape(v, `${at}[${i}]`, out));
+  if (type === 'object') Object.keys(value).forEach((k) => shape(value[k], `${at}.${k}`, out));
+  return out;
+}
+
+const SECRET_NAMES = [
+  'password', 'passwd', 'pwd', 'passcode', 'secret', 'client_secret', 'clientSecret', 'Client-Secret', 'token',
+  'access_token', 'refreshToken', 'id_token', 'auth-token', 'API_KEY', 'apiKey', 'private_key', 'Authorization',
+  'cookie', 'Set-Cookie', 'sessionId', 'OTP', 'pin', 'CVV', 'card_number', 'cardNumber',
+];
+
+describe('masking JSON bodies', () => {
+  it('masks every secret name, ignoring case, underscores and hyphens', () => {
+    for (const name of SECRET_NAMES) {
+      assert.deepEqual(json({ [name]: 'fake-value', keep: 'me' }), { [name]: '***', keep: 'me' }, name);
+    }
+  });
+
+  it('keeps names that only contain a secret name', () => {
+    const body = { tokenType: 'access', tokenCount: 3, passwordless: true, pinned: 'yes', secretary: 'Sam' };
+    assert.deepEqual(json(body), body);
+  });
+
+  it('works at any depth and inside arrays, keeping every JSON type', () => {
+    const body = {
+      users: [{ name: 'a', password: 'fake-1', pin: 1234 }],
+      deep: { er: { token: null, cvv: true } },
+      secret: { list: ['fake-2', 7, false, null], inner: { note: 'fake-3' } },
+      status: 'ACTIVE',
+    };
+    const masked = json(body);
+    assert.deepEqual(masked, {
+      users: [{ name: 'a', password: '***', pin: 0 }],
+      deep: { er: { token: null, cvv: true } },
+      secret: { list: ['***', 0, false, null], inner: { note: '***' } },
+      status: 'ACTIVE',
+    });
+    assert.deepEqual(shape(masked), shape(body));
+  });
+
+  it('masks JWTs and bearer values under any name, also at the top', () => {
+    assert.deepEqual(json({ data: FAKE_JWT, h: 'Bearer fake-abc', note: 'bearers of news' }), {
+      data: '***',
+      h: '***',
+      note: 'bearers of news',
+    });
+    assert.equal(json(FAKE_JWT), '***');
+    assert.deepEqual(json([FAKE_JWT]), ['***']);
+  });
+
+  it('leaves the text of everything else exactly as it was', () => {
+    const text = '{ "id": 12345678901234567890, "price": 1.0, "password" : "fake\\"q", "a":1,"a":2 }';
+    assert.equal(
+      textToApiPayload(JSON_CT, text).jsonBody,
+      '{ "id": 12345678901234567890, "price": 1.0, "password" : "***", "a":1,"a":2 }',
+    );
+    assert.equal(textToApiPayload(JSON_CT, '{ "a" : 1.50 }').jsonBody, '{ "a" : 1.50 }');
+  });
+
+  it('matches bracketed and dotted names by their parts', () => {
+    assert.deepEqual(json({ 'user.password': 'fake', 'card[cvv]': '000' }), { 'user.password': '***', 'card[cvv]': '***' });
+  });
+
+  it('masks an unspecified content type that parses as JSON', () => {
+    assert.equal(textToApiPayload(undefined, '{"token":"fake"}').jsonBody, '{"token":"***"}');
+  });
+});
+
+describe('extra names', () => {
+  afterEach(() => delete process.env.TESTCHIMP_API_COVERAGE_MASK_FIELDS);
+
+  it('come from TESTCHIMP_API_COVERAGE_MASK_FIELDS', () => {
+    process.env.TESTCHIMP_API_COVERAGE_MASK_FIELDS = ' Tax_File-Number , ssn,';
+    assert.deepEqual(json({ taxFileNumber: '000', SSN: 1, tax: 'x', password: 'fake' }), {
+      taxFileNumber: '***',
+      SSN: 0,
+      tax: 'x',
+      password: '***',
+    });
+  });
+});
+
+describe('masking form bodies', () => {
+  it('masks fields by name and value', () => {
+    const p = textToApiPayload(FORM_CT, `user=a&password=fake&user%5Bpin%5D=1&x=${FAKE_JWT}&tokenType=b`);
+    assert.deepEqual(p.formFields, { user: 'a', password: '***', 'user[pin]': '***', x: '***', tokenType: 'b' });
+  });
+
+  it('drops a form that is not really a form and names a secret', () => {
+    omitted(textToApiPayload(FORM_CT, '{"password":"fake"}'), FORM_CT);
+    omitted(textToApiPayload(FORM_CT, FAKE_JWT), FORM_CT);
+  });
+
+  it('drops a form whose cut field mentions a secret', () => {
+    omitted(textToApiPayload(FORM_CT, `blob=password:fake ${'a'.repeat(PAYLOAD_MAX)}`), FORM_CT);
+    const long = textToApiPayload(FORM_CT, `note=${'a'.repeat(PAYLOAD_MAX + 10)}&password=fake`);
+    assert.equal(long.formFields.note.length, PAYLOAD_MAX);
+    assert.equal(long.formFields.password, '***');
+  });
+});
+
+describe('bodies that cannot be parsed, or are cut', () => {
+  const big = 'a'.repeat(PAYLOAD_MAX);
+
+  it('are dropped when they name a secret or carry a token', () => {
+    for (const [ct, text] of [
+      [JSON_CT, '{"password":"fake",'],
+      [JSON_CT, ")]}'\n{\"client_secret\":\"fake\"}"],
+      [JSON_CT, '{"pass\\u0077ord":"fake",'],
+      [JSON_CT, `garbage ${FAKE_JWT}`],
+      [JSON_CT, 'garbage Bearer fake-abcdef'],
+      ['application/xml', '<a><password>fake</password></a>'],
+      ['text/xml', '<a apiKey="fake"/>'],
+      [JSON_CT, JSON.stringify({ password: 'fake', big })],
+      [JSON_CT, JSON.stringify({ big, data: FAKE_JWT })],
+    ]) {
+      omitted(textToApiPayload(ct, text), ct);
+    }
+  });
+
+  it('are kept as before when they do not', () => {
+    assert.equal(textToApiPayload(JSON_CT, '{"tokenType":"a",').jsonBody, '{"tokenType":"a",');
+    assert.equal(textToApiPayload('application/xml', '<a><pinned>1</pinned></a>').xmlBody, '<a><pinned>1</pinned></a>');
+    assert.equal(textToApiPayload(JSON_CT, JSON.stringify({ big })).jsonBody.length, PAYLOAD_MAX);
+    assert.equal(textToApiPayload('text/plain', 'password=fake'), undefined);
+  });
+});
+
+describe('every captured call', () => {
+  const secrets = /fake-pw|fake-q|fake-resp|eyJmYWtl/;
+
+  function response({ url, post, reqCt, body }) {
+    const request = {
+      url: () => url,
+      method: () => 'POST',
+      resourceType: () => 'fetch',
+      headers: () => ({ 'content-type': reqCt, authorization: 'Bearer fake-q', cookie: 'sid=fake-q' }),
+      postData: () => post,
+    };
+    return {
+      request: () => request,
+      status: () => 200,
+      headers: () => ({ 'content-type': JSON_CT, 'set-cookie': 'sid=fake-resp' }),
+      text: async () => body,
+    };
+  }
+
+  it('from a page: query, path, request and response', async () => {
+    const handlers = {};
+    const page = { on: (e, f) => (handlers[e] = f) };
+    attachApiCoverageCapture(page);
+    handlers.response(
+      response({
+        url: `https://x.test/reset/${FAKE_JWT}?access_token=fake-q&page=2&code=${FAKE_JWT}`,
+        post: '{"password":"fake-pw"}',
+        reqCt: JSON_CT,
+        body: '{"refresh_token":"fake-resp","ok":true}',
+      }),
+    );
+    const [i] = await drainApiCoverageInteractions(page);
+    assert.equal(i.endpoint, '/reset/***');
+    assert.deepEqual(i.queryParams, { access_token: '***', page: '2', code: '***' });
+    assert.equal(i.requestPayload.jsonBody, '{"password":"***"}');
+    assert.equal(i.responsePayload.jsonBody, '{"refresh_token":"***","ok":true}');
+    assert.doesNotMatch(JSON.stringify(i), secrets);
+  });
+
+  it('from the API client: data object, form and response', async () => {
+    const call = (options) => buildRequestPayload({ urlOrRequest: '/a', options, startedAtMillis: 0 });
+    assert.equal(call({ data: { password: 'fake-pw', n: 1 } }).jsonBody, '{"password":"***","n":1}');
+    assert.equal(call({ data: Buffer.from('{"token":"fake-pw"}'), headers: { 'content-type': JSON_CT } }).jsonBody, '{"token":"***"}');
+    assert.deepEqual(call({ form: { password: 'fake-pw', pin: 12, user: 'a' } }).formFields, {
+      password: '***',
+      pin: '***',
+      user: 'a',
+    });
+    const form = new FormData();
+    form.append('client_secret', 'fake-pw');
+    assert.deepEqual(call({ form }).formFields, { client_secret: '***' });
+    assert.equal(call({ multipart: { password: 'fake-pw' } }).kind, 'OMITTED');
+
+    const recorder = new ApiRequestRecorder({ urlRegex: null, capturePayloads: true });
+    await recorder.record(
+      { urlOrRequest: '/a', options: { data: { password: 'fake-pw' } }, startedAtMillis: Date.now() },
+      {
+        url: () => `https://x.test/a/${FAKE_JWT}?token=fake-q`,
+        status: () => 200,
+        headers: () => ({ 'content-type': JSON_CT }),
+        text: async () => '{"sessionId":"fake-resp"}',
+      },
+    );
+    const [i] = await recorder.finish(100);
+    assert.equal(i.endpoint, '/a/***');
+    assert.doesNotMatch(JSON.stringify(i), secrets);
+  });
+
+  it('gives the same schema coverage as before masking', () => {
+    const body = { auth: { password: 'fake', otp: 123456 }, items: [{ token: 'fake', kind: 'A' }], cookie: { a: [null] } };
+    assert.deepEqual(shape(json(body)), shape(body));
+    const form = textToApiPayload(FORM_CT, 'password=fake&kind=A');
+    assert.deepEqual(Object.keys(form.formFields), ['password', 'kind']);
+  });
+
+  it('never logs a value', () => {
+    const lines = [];
+    const originals = ['log', 'warn', 'error', 'debug', 'info'].map((k) => [k, console[k]]);
+    originals.forEach(([k]) => (console[k] = (...a) => lines.push(a.join(' '))));
+    try {
+      textToApiPayload(JSON_CT, '{"password":"fake-pw"}');
+      textToApiPayload(JSON_CT, '{"password":"fake-pw",');
+      textToApiPayload(FORM_CT, 'password=fake-pw');
+    } finally {
+      originals.forEach(([k, f]) => (console[k] = f));
+    }
+    assert.deepEqual(lines, []);
+  });
+});

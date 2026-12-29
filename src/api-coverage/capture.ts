@@ -16,7 +16,8 @@
  * Playwright does not expose this on Response, so route handlers registered after capture attaches
  * are instrumented in-process. Instrumentation is best-effort and must never alter route behavior.
  */
-import type { Page, Request, Route } from '@playwright/test';
+import * as vm from 'vm';
+import type { Page, Request, Response, Route } from '@playwright/test';
 import { isSecretValue, maskField, maskJson, maskPath, maskQueryParams, mentionsSecret } from './mask';
 
 /**
@@ -143,11 +144,14 @@ export function buildApiCoverageUrlRegex(): RegExp | null {
 export const PAYLOAD_MAX = 65536;
 const BUFFER_KEY = '__testchimpApiCoverageBuffers';
 const PENDING_KEY = '__testchimpApiCoveragePending';
-const ROUTING_INSTRUMENTED = Symbol('testchimpApiCoverageRoutingInstrumented');
-const ROUTE_FULFILL_INSTRUMENTED = Symbol('testchimpApiCoverageRouteFulfillInstrumented');
+// Global symbols, so two installed copies of this package wrap once and agree on what was mocked.
+const ROUTING_INSTRUMENTED = Symbol.for('testchimp.apiCoverage.routing');
+const ROUTE_FULFILL_INSTRUMENTED = Symbol.for('testchimp.apiCoverage.fulfill');
+const FULFILLED = Symbol.for('testchimp.apiCoverage.fulfilled');
 
 /** Shared across pages in a worker so context-level routes can mark the owning page's request. */
-const fulfilledRequests = new WeakSet<object>();
+const fulfilledRequests: WeakSet<object> = ((globalThis as { [FULFILLED]?: WeakSet<object> })[FULFILLED] ??=
+  new WeakSet<object>());
 
 const SKIP_RESOURCE_TYPES = new Set([
   'image',
@@ -486,11 +490,30 @@ function instrumentRouteFulfill(route: Route): void {
   }
 }
 
+// Playwright ignores `node:` frames when it finds the caller of an API step, so a `route` step keeps pointing
+// at the user's line.
+type Forward = (original: unknown, map: unknown) => unknown;
+let forwards: { route: Forward; unroute: Forward } | undefined;
+
+function getForwards(): { route: Forward; unroute: Forward } {
+  return (forwards ??= vm.runInThisContext(
+    `({
+      route: (original, wrap) => async function route(url, handler, options) {
+        return original(url, wrap(handler), options);
+      },
+      unroute: (original, wrapped) => async function unroute(url, handler) {
+        return handler ? original(url, wrapped(handler)) : original(url);
+      },
+    })`,
+    { filename: 'node:testchimp/api-routes' },
+  ) as { route: Forward; unroute: Forward });
+}
+
 /**
  * Wrap subsequently registered route handlers while preserving `unroute(url, handler)` identity.
  * Install failures are deliberately ignored: missing mocked coverage is preferable to test impact.
  */
-function instrumentRoutingTarget(target: RoutingTarget): void {
+export function instrumentRoutingTarget(target: RoutingTarget): void {
   const routeDescriptor = Object.getOwnPropertyDescriptor(target, 'route');
   const unrouteDescriptor = Object.getOwnPropertyDescriptor(target, 'unroute');
   let routeReplaced = false;
@@ -505,7 +528,7 @@ function instrumentRoutingTarget(target: RoutingTarget): void {
       Parameters<Page['route']>[1]
     >();
 
-    const instrumentedRoute: Page['route'] = async (url, handler, options) => {
+    const instrumentedRoute = getForwards().route(originalRoute, (handler: Parameters<Page['route']>[1]) => {
       let wrappedHandler = wrappedHandlers.get(handler);
       if (!wrappedHandler) {
         wrappedHandler = (route, request) => {
@@ -514,13 +537,13 @@ function instrumentRoutingTarget(target: RoutingTarget): void {
         };
         wrappedHandlers.set(handler, wrappedHandler);
       }
-      return originalRoute(url, wrappedHandler, options);
-    };
+      return wrappedHandler;
+    });
 
-    const instrumentedUnroute: Page['unroute'] = async (url, handler) => {
-      if (!handler) return originalUnroute(url);
-      return originalUnroute(url, wrappedHandlers.get(handler) ?? handler);
-    };
+    const instrumentedUnroute = getForwards().unroute(
+      originalUnroute,
+      (handler: Parameters<Page['route']>[1]) => wrappedHandlers.get(handler) ?? handler,
+    );
 
     Object.defineProperty(target, 'route', {
       configurable: true,
@@ -596,63 +619,75 @@ export function attachApiCoverageCapture(
   });
 
   page.on('response', (response) => {
-    const work = (async () => {
-      try {
-        const req = response.request();
-        const url = req.url();
-        if (regex && !regex.test(url)) return;
-        const resourceType = req.resourceType();
-        if (shouldSkipResourceType(resourceType)) {
-          return;
-        }
-        const status = response.status();
-        const startedAtMillis = starts.get(req as object) ?? Date.now();
-        const rt = Math.max(0, Date.now() - startedAtMillis);
-        const reqCt = req.headers()['content-type'];
-        const resCt = response.headers()['content-type'];
-        // Consume the marker: each Playwright Request has at most one response.
-        // Legacy header remains a supported opt-in for pre-instrumentation handlers.
-        const mocked =
-          fulfilledRequests.delete(req as object) || hasLegacyMockedHeader(req, response);
-
-        let requestPayload: ApiPayload | undefined;
-        if (capturePayloads) {
-          try {
-            const post = req.postData();
-            if (post) {
-              requestPayload = textToApiPayload(reqCt, post);
-            }
-          } catch {
-            /* ignore */
-          }
-        }
-
-        let responsePayload: ApiPayload | undefined;
-        if (capturePayloads && !shouldSkipBodyForStatus(status) && !isSkippableContentType(resCt)) {
-          responsePayload = await bodyToApiPayload(resCt, () => response.text(), bodyTimeoutMs);
-        } else if (capturePayloads && isSkippableContentType(resCt)) {
-          responsePayload = { kind: ApiPayloadKind.OMITTED, contentType: resCt };
-        }
-
-        pushInteraction(page, {
-          ...maskedTarget(url),
-          httpMethod: req.method(),
-          responseCode: status,
-          requestPayload,
-          responsePayload,
-          responseTimeMs: rt,
-          startedAtMillis,
-          testMode: ApiOperationTestMode.AUTOMATION,
-          interactionType: mocked ? ApiOperationInteractionType.MOCKED : ApiOperationInteractionType.REAL,
-        });
-      } catch {
-        /* ignore — capture must never throw into the test */
-      }
-    })();
+    const req = response.request();
+    const work = interactionFromResponse(response, starts.get(req as object), {
+      urlRegex: regex,
+      capturePayloads,
+      bodyTimeoutMs,
+    }).then((interaction) => {
+      if (interaction) pushInteraction(page, interaction);
+    });
     const pending = getPending(page);
     pending.add(work);
     void work.finally(() => pending.delete(work));
   });
+}
+
+/** The interaction for a browser response, or undefined when the call is not captured. Never rejects. */
+export async function interactionFromResponse(
+  response: Response,
+  startedAt: number | undefined,
+  opts: { urlRegex: RegExp | null; capturePayloads: boolean; bodyTimeoutMs: number }
+): Promise<ApiOperationInteractionPayload | undefined> {
+  const { urlRegex, capturePayloads, bodyTimeoutMs } = opts;
+  try {
+    const req: Request = response.request();
+    const url = req.url();
+    if (urlRegex && !urlRegex.test(url)) return undefined;
+    if (shouldSkipResourceType(req.resourceType())) return undefined;
+    const status = response.status();
+    const startedAtMillis = startedAt ?? Date.now();
+    const rt = Math.max(0, Date.now() - startedAtMillis);
+    const reqCt = req.headers()['content-type'];
+    const resCt = response.headers()['content-type'];
+    // Consume the marker: each Playwright Request has at most one response.
+    // Legacy header remains a supported opt-in for pre-instrumentation handlers.
+    const mocked = fulfilledRequests.delete(req as object) || hasLegacyMockedHeader(req, response);
+
+    let requestPayload: ApiPayload | undefined;
+    if (capturePayloads) {
+      try {
+        const post = req.postData();
+        if (post) {
+          requestPayload = textToApiPayload(reqCt, post);
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+
+    let responsePayload: ApiPayload | undefined;
+    if (capturePayloads && !shouldSkipBodyForStatus(status) && !isSkippableContentType(resCt)) {
+      responsePayload = await bodyToApiPayload(resCt, () => response.text(), bodyTimeoutMs);
+    } else if (capturePayloads && isSkippableContentType(resCt)) {
+      responsePayload = { kind: ApiPayloadKind.OMITTED, contentType: resCt };
+    }
+
+    return {
+      ...maskedTarget(url),
+      httpMethod: req.method(),
+      responseCode: status,
+      requestPayload,
+      responsePayload,
+      responseTimeMs: rt,
+      startedAtMillis,
+      testMode: ApiOperationTestMode.AUTOMATION,
+      interactionType: mocked ? ApiOperationInteractionType.MOCKED : ApiOperationInteractionType.REAL,
+    };
+  } catch {
+    // Capture must never throw into the test.
+    return undefined;
+  }
 }
 
 /**

@@ -5,10 +5,14 @@
  * what was recorded before (the `page` fixture's page, and the tabs and popups of its context) keeps the waits it
  * had then; everything added since is best effort, within one budget of waiting per test. All state sits under a
  * global symbol, so two installed copies of this package share it: one page is recorded once.
+ *
+ * API capture (api-coverage/added-pages.ts) hangs off the same wraps, with or without code coverage.
  */
 import * as vm from 'vm';
 import { PageCoverageRecorder, type CdpLike } from './code-coverage/recorder';
 import { coveragePollMs, writeInventoryOnce, writeScriptOnce } from './code-coverage/raw';
+import { currentCapture, observeContext, observePage, pendingBodies } from './api-coverage/added-pages';
+import { isApiCoverageEnabled } from './api-coverage/capture';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -60,6 +64,8 @@ const OWN_SESSION = Symbol.for('testchimp.pageTracking.newCDPSession');
 
 /** All the waiting one test may do for pages added since the `page` fixture's context. */
 const BUDGET_MS = 500;
+/** Of that, what waiting for API bodies may use while code coverage needs the rest. */
+const CAPTURE_WITH_COVERAGE_MS = 250;
 /** A page that used up this much of a wait without answering is not asked again. */
 const SILENT_MS = 200;
 /** The waits for what was recorded before, unchanged. */
@@ -87,6 +93,11 @@ export function startTest(): void {
   state.primaryNext = false;
   state.fixtureContext = undefined;
   state.pages.forEach((entry) => (entry.done = false));
+}
+
+/** A new test, for runs without code coverage, where `startTest` is not called. */
+export function resetBudget(): void {
+  tracking().spentMs = 0;
 }
 
 /** The next page to be tracked is the `page` fixture's. */
@@ -127,6 +138,25 @@ export async function withinBudget(work: Promise<unknown>): Promise<boolean> {
   if (--state.waiting === 0) state.spentMs += Date.now() - state.waitingSince;
   return finished;
 }
+
+/**
+ * Before something closes: waits, within the budget, for the API bodies still being read from it. Undefined when
+ * there are none, so that the call is not put off.
+ */
+export function captureWait(pick: (from: { context: any; page: any }) => boolean): Promise<unknown> | undefined {
+  const capture = currentCapture();
+  const work = capture && pendingBodies(capture, pick);
+  if (!work) return undefined;
+  const left = (tracking().batchDir ? CAPTURE_WITH_COVERAGE_MS : BUDGET_MS) - capture.waitedMs;
+  if (left <= 0) return undefined;
+  const since = Date.now();
+  return withinBudget(bounded(work, left)).then(() => {
+    capture.waitedMs += Date.now() - since;
+  });
+}
+
+const both = (a: Promise<unknown> | undefined, b: Promise<unknown> | undefined): Promise<unknown> | undefined =>
+  a && b ? Promise.all([a, b]) : (a ?? b);
 
 function note(why: string): void {
   const state = tracking();
@@ -346,8 +376,10 @@ function watchSession(target: any, session: any): void {
 export function watchBrowserType(browserType: any): void {
   wrapClass(browserType, {
     launch: { after: (_t, browser) => (watchBrowser(browser), undefined) },
-    connect: { after: (_t, browser) => (watchBrowser(browser), undefined) },
-    connectOverCDP: { after: (_t, browser) => (watchBrowser(browser), undefined) },
+    connect: { after: (_t, browser) => (watchBrowser(browser), browser?.contexts?.().forEach(observeContext), undefined) },
+    connectOverCDP: {
+      after: (_t, browser) => (watchBrowser(browser), browser?.contexts?.().forEach(observeContext), undefined),
+    },
     launchPersistentContext: { after: (_t, context) => attachedAll(context) },
   });
 }
@@ -356,18 +388,27 @@ export function watchBrowser(browser: any): void {
   wrapClass(browser, {
     newContext: { after: (_t, context) => attachedAll(context) },
     newPage: { after: (_t, page) => attached(page) },
-    close: { before: (b) => beforeCloseAll((e) => e.page.context().browser() === b) },
+    close: {
+      before: (b) =>
+        both(
+          beforeCloseAll((e) => e.page.context().browser() === b),
+          captureWait((from) => from.context.browser() === b),
+        ),
+    },
   });
 }
 
 /** Records the context's pages, the ones it has and the ones it gets (popups, new tabs). Does not wait. */
 export function watchContext(context: any): void {
   if (!context || typeof context.pages !== 'function') return;
+  observeContext(context);
   wrapClass(context, {
     // Awaited, so that the first load of the new page is recorded.
     newPage: { after: (_t, page) => attached(page) },
     newCDPSession: { after: (_t, session, args) => (watchSession(args[0], session), undefined) },
-    close: { before: (c) => beforeCloseAll((e) => e.page.context() === c) },
+    close: {
+      before: (c) => both(beforeCloseAll((e) => e.page.context() === c), captureWait((from) => from.context === c)),
+    },
   });
   if (!context[WATCHED] && typeof context.on === 'function') {
     context[WATCHED] = true;
@@ -459,10 +500,25 @@ function watchHealth(entry: TrackedPage): void {
   });
 }
 
+function wrapPage(page: any): void {
+  wrapClass(page, {
+    goto: { before: beforeNavigation },
+    reload: { before: beforeNavigation },
+    goBack: { before: beforeNavigation },
+    goForward: { before: beforeNavigation },
+    close: { before: (p) => both(beforePageClose(p), captureWait((from) => from.page === p)) },
+  });
+}
+
 /** Starts recording a page. Safe to call any number of times; does not wait. */
 function track(page: any): TrackedPage | undefined {
   const state = tracking();
-  if (!page || !state.batchDir) return undefined;
+  if (!page) return undefined;
+  if (isApiCoverageEnabled()) {
+    observePage(page);
+    wrapPage(page);
+  }
+  if (!state.batchDir) return undefined;
   const known = state.pages.get(page);
   if (known) return known;
   const context = page.context();
@@ -478,13 +534,7 @@ function track(page: any): TrackedPage | undefined {
     primary,
   };
   state.pages.set(page, entry);
-  wrapClass(page, {
-    goto: { before: beforeNavigation },
-    reload: { before: beforeNavigation },
-    goBack: { before: beforeNavigation },
-    goForward: { before: beforeNavigation },
-    close: { before: (p) => beforePageClose(p) },
-  });
+  wrapPage(page);
   if (!entry.records) return entry;
   watchHealth(entry);
   const coverage = page.coverage;

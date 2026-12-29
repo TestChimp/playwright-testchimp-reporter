@@ -99,31 +99,55 @@ const ASSIGNED_WORDS = [
   'sid',
   ...[...SECRET_PAIRS].flatMap((pair) => ['_', '-', ' ', ''].map((joint) => pair.replace(' ', joint))),
 ].filter((word, i, all) => all.indexOf(word) === i && !all.some((other) => other !== word && word.endsWith(other)));
-/** These count only at the start of a word, so that `spin=` and `inside:` stay. */
-const WHOLE_ONLY = new Set(['pin', 'otp', 'cvv', 'cvc', 'jwt', 'sid']);
 /** What may stand between a secret word and its `=` or `:`, three at most. */
 const BEFORE_ASSIGN = ['"', "'", ' ', '\t', '\\', '%22', '%27', '%20', '+'];
 const ASSIGN = ['=', ':', '%3d', '%3a'];
 
-/** Whether the text gives a secret word a value: `password=x`, `"token": "x"`, also URL encoded. */
-function assignsSecret(text: string): boolean {
-  if (!text.includes('=') && !text.includes(':') && !text.includes('%3')) return false;
+/** A name is read this far back from its `=` or `:`. */
+const NAME_MAX = 128;
+const NAME_CHAR = /[\p{L}\d_.[\]-]/u;
+/** `[` and `]`, URL encoded. */
+const ENCODED_BRACKET = /^%5[bd]$/i;
+const HOLDS_SECRET_WORD = new RegExp(ASSIGNED_WORDS.join('|'), 'i');
+const SIGN = /[=:]|%3[da]/gi;
+
+/** Where the name that ends at `end` starts. An escape such as `%3D` is not part of it. */
+function nameStart(text: string, end: number): number {
+  let start = end;
+  while (start > 0 && end - start < NAME_MAX) {
+    const escape = text[start - 3] === '%' ? text.slice(start - 3, start) : '';
+    if (ENCODED_BRACKET.test(escape)) start -= 3;
+    else if (NAME_CHAR.test(text[start - 1]!) && !/^%[\da-f]{2}$/i.test(escape)) start -= 1;
+    else break;
+  }
+  return start;
+}
+
+/**
+ * Whether the text gives a secret name a value: `password=x`, `"tokenValue": "x"`, also URL encoded. One pass over
+ * the `=` and `:` signs; the whole name before each is judged by the name rule.
+ */
+function assignsSecret(text: string, isSecret: (name: string) => boolean): boolean {
+  if (!HOLDS_SECRET_WORD.test(text)) return false;
   const lower = lowerAscii(text);
-  return ASSIGNED_WORDS.some((word) => {
-    for (let at = lower.indexOf(word); at >= 0; at = lower.indexOf(word, at + 1)) {
-      // A capital starts a word too, as in `userPin`.
-      if (WHOLE_ONLY.has(word) && /[a-z]/.test(lower[at - 1] ?? '') && !/[A-Z]/.test(text[at]!)) continue;
-      let next = at + word.length;
-      if (lower[next] === 's') next += 1;
-      for (let skipped = 0; skipped < 3; skipped += 1) {
-        const gap = BEFORE_ASSIGN.find((unit) => lower.startsWith(unit, next));
-        if (!gap) break;
-        next += gap.length;
-      }
-      if (ASSIGN.some((sign) => lower.startsWith(sign, next))) return true;
+  SIGN.lastIndex = 0;
+  for (let sign = SIGN.exec(text); sign; sign = SIGN.exec(text)) {
+    let end = sign.index;
+    for (let skipped = 0; skipped < 3; skipped += 1) {
+      const gap = BEFORE_ASSIGN.find((unit) => lower.endsWith(unit, end));
+      if (!gap) break;
+      end -= gap.length;
     }
-    return false;
-  });
+    const start = nameStart(text, end);
+    let name = text.slice(start, end);
+    // Two words with one space between them, for names like "card number".
+    if (text[start - 1] === ' ') name = `${text.slice(nameStart(text, start - 1), start - 1)} ${name}`;
+    if (!HOLDS_SECRET_WORD.test(name)) continue;
+    name = name.replace(/%5b/gi, '[').replace(/%5d/gi, ']');
+    // `Oldpwd=` in a connection string: `pwd` counts at the end of a word too.
+    if (isSecret(name) || /pwds?$/i.test(name)) return true;
+  }
+  return false;
 }
 
 function endOfRun(text: string, from: number, char: RegExp): number {
@@ -200,15 +224,15 @@ function maskValue(value: string, isSecret: (name: string) => boolean, depth = 0
     }
     if (parsed !== undefined) return maskParsed(value, parsed, isSecret, depth + 1);
   }
-  return assignsSecret(value) ? MASK : maskJwts(maskBearers(value));
+  return assignsSecret(value, isSecret) ? MASK : maskJwts(maskBearers(value));
 }
 
 /** For text we cannot take apart: whether it names a secret, or carries a JWT or bearer credential anywhere. */
 export function mentionsSecret(text: string): boolean {
   const plain = text.replace(/\\u([0-9a-fA-F]{4})|%([0-9a-fA-F]{2})/g, (_m, u, p) => String.fromCharCode(parseInt(u ?? p, 16)));
-  // Any `eyJ`: a token in a body we cannot take apart may be cut.
-  if (plain.includes('eyJ') || /\bbearer[\s+]+[\w.~/=-]/i.test(plain) || assignsSecret(text)) return true;
   const isSecret = secretNames();
+  // Any `eyJ`: a token in a body we cannot take apart may be cut.
+  if (plain.includes('eyJ') || /\bbearer[\s+]+[\w.~/=-]/i.test(plain) || assignsSecret(text, isSecret)) return true;
   const word = /[A-Za-z][\w-]*/g;
   let previous = '';
   let previousEnd = -2;

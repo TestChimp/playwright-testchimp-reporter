@@ -24,6 +24,8 @@ const BODIES = {
   'deeply nested JSON': (n) => `[${Array(Math.ceil(n / 600)).fill(nested(100)).join(',')}]`,
   'one very deep nest': (n) => nested(Math.ceil(n / 6)),
   'many records': records,
+  'one long name full of secret words': (n) => JSON.stringify({ note: `${fill('tokenpin.password_', n)}Type: a` }),
+  'many assignments that keep': (n) => JSON.stringify({ note: fill('tokenType=a&spin=1&', n) }),
   'secret words that assign nothing': (n) => JSON.stringify({ note: `: ${fill('password" pin token   ', n)}` }),
   'many short strings with colons': (n) => JSON.stringify(Array(Math.ceil(n / 12)).fill('at 12:30:00')),
   'JSON held in a string': (n) => JSON.stringify({ payload: records(n) }),

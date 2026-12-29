@@ -461,3 +461,22 @@ describe('a secret named beside its value', () => {
     assert.deepEqual(json(kept), kept);
   });
 });
+
+describe('the whole name before an assignment decides', () => {
+  const masked = [
+    'a&password_confirmation=LEAK', 'a&password2=LEAK', 'a&user[password]=LEAK', 'tokenValue: LEAK', 'a&pin_code=LEAK',
+    'user%5Bpassword%5D=LEAK', '%3Dpin_code%3DLEAK',
+  ];
+  const kept = [
+    'a&password_confirmation_required=1', 'a&password2Hint=b', 'a&user[passwordPolicy]=c', 'tokenType: d',
+    'a&spin_code=1', 'spin=1',
+  ];
+
+  it('masks the five names the re-review found, and keeps their counterparts', () => {
+    assert.deepEqual(json(masked), masked.map(() => '***'));
+    assert.deepEqual(json(kept), kept);
+    for (const value of masked) {
+      omitted(textToApiPayload('application/xml', `<a>${value}</a>`), 'application/xml');
+    }
+  });
+});

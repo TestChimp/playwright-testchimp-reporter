@@ -153,6 +153,7 @@ Secrets are masked in your own test process, before anything is attached or uplo
 - **By name.** A name is split into words at camelCase, `_`, `-`, `.`, spaces and digits, ignoring case. It is masked when:
   - any word is `password`, `passwd`, `pwd`, `passcode`, `passphrase`, `secret`, `token`, `otp`, `pin`, `cvv`, `cvc`, `cookie`, `authorization`, `credential`, `credentials`, `signature` or `jwt` (also written as one word: `apikey`, `sessionid`, `setcookie`, `accesstoken`, `refreshtoken`, `idtoken`, `authtoken`, `clientsecret`, `privatekey`, `cardnumber`): `newPassword`, `tokenValue`, `cookieHeader`;
   - or two words in a row are `api key`, `private key`, `access key`, `secret key`, `session id`, `card number` or `client secret`: `x-api-key`, `apiKeyValue`;
+  - any of those with a trailing `s` counts too: `tokens`, `cookies`, `passwords`, `apiKeys`;
   - or the whole name is `sid`;
   - unless the last word only describes it: `policy`, `rules`, `length`, `strength`, `hint`, `type`, `count`, `changed`, `at`, `expires`, `expiry`, `ttl`, `lifetime`, `required`, `enabled`, `reset`, `consent`, `format` or `kind`. A link often carries a token, so `passwordResetUrl` and `tokenUrl` are masked.
   - In `user[password]` or `password[confirmation]` each bracketed part is read as a level of nesting.

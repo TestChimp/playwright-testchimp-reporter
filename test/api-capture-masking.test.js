@@ -102,9 +102,13 @@ const MASKED = [
   'tokenValue', 'tokenString', 'secretValue', 'secretName', 'apiKeyValue', 'apikeyValue', 'cookieHeader',
   'otpCode', 'pinNumber', 'cvvNumber', 'cvcCode', 'authorizationHeader', 'credentialJson', 'signatureValue',
   'jwtIssuer', 'privateKeyPem', 'accessKeyId', 'secretKeyBase', 'sessionIdValue', 'cardNumberLast4',
+  // Plurals.
+  'passwords', 'passwords[0]', 'tokens', 'secrets', 'cookies', 'credentials', 'apiKeys', 'api_keys', 'privateKeys',
+  'cardNumbers', 'sessionIds', 'signatures', 'otps', 'pins', 'clientSecrets', 'refreshtokens',
   'passwordResetUrl', 'tokenUrl', 'token_endpoint', 'secretEndpoint',
 ];
 const KEPT = [
+  'keys', 'ids', 'numbers', 'sessions', 'tokenTypes_count', 'passwordsCount', 'secretsEnabled', 'status', 'access',
   'tokenType', 'tokenCount', 'passwordless', 'passwordPolicy', 'pinned', 'secretary', 'keyboard', 'monkey',
   'cookieConsent', 'key', 'primaryKey', 'publicKey', 'session', 'id', 'userId', 'cardHolder', 'number', 'code',
   'zipCode', 'passwordRules', 'passwordLength', 'password_strength', 'passwordHint', 'passwordType',

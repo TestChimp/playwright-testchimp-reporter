@@ -24,6 +24,9 @@ const DESCRIBING = new Set([
   'lifetime', 'required', 'enabled', 'reset', 'consent', 'format', 'kind',
 ]);
 
+/** The word, or what it is the plural of, when that is in the set. */
+const listed = (set: Set<string>, word: string): boolean => set.has(word) || (word.endsWith('s') && set.has(word.slice(0, -1)));
+
 /** Splits at camelCase, and at anything that is not a letter (`_`, `-`, `.`, spaces, digits). */
 function wordsOf(name: string): string[] {
   return name
@@ -38,9 +41,9 @@ function isBuiltInSecret(name: string): boolean {
   const words = wordsOf(name);
   const whole = words.join('');
   // The whole name run together is for names like `p_w_d`; `sid` counts only as the whole name.
-  if (SECRET_WORDS.has(whole) || whole === 'sid') return true;
+  if (listed(SECRET_WORDS, whole) || whole === 'sid') return true;
   if (DESCRIBING.has(words[words.length - 1] ?? '')) return false;
-  return words.some((word, i) => SECRET_WORDS.has(word) || SECRET_PAIRS.has(`${word} ${words[i + 1]}`));
+  return words.some((word, i) => listed(SECRET_WORDS, word) || listed(SECRET_PAIRS, `${word} ${words[i + 1]}`));
 }
 
 const normalise = (name: string): string => name.toLowerCase().replace(/[_\-\s]/g, '');

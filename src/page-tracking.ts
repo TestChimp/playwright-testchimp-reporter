@@ -181,6 +181,12 @@ export async function takeAtTestEnd(entry: TrackedPage, withBuildSha: boolean): 
     return undefined;
   }
   if (entry.aside) return undefined;
+  // A dialog opened while the recorder was starting keeps it from finishing: waiting would cost every later test
+  // the whole budget while the page stays open.
+  if (entry.dialog && !entry.recorder?.recording) {
+    note(NO_ANSWER);
+    return undefined;
+  }
   await withinBudget(entry.ready);
   const recorder = entry.recorder;
   if (!recorder?.recording) return undefined;

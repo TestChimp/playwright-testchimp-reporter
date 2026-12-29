@@ -24,6 +24,15 @@ const DESCRIBING = new Set([
   'lifetime', 'required', 'enabled', 'reset', 'consent', 'format', 'kind',
 ]);
 
+/**
+ * A name written as one word (`confirmpassword`, `JSESSIONID`) is also masked when it ends with one of these. The
+ * short secret words are not here, so that `spin` and `topt` stay.
+ */
+const ONE_WORD_ENDINGS = [
+  'password', 'passwd', 'passcode', 'passphrase', 'token', 'secret', 'cookie', 'apikey', 'secretkey', 'privatekey',
+  'accesskey', 'authorization', 'credential', 'signature', 'sessionid', 'sessid',
+];
+
 /** The word, or what it is the plural of, when that is in the set. */
 const listed = (set: Set<string>, word: string): boolean => set.has(word) || (word.endsWith('s') && set.has(word.slice(0, -1)));
 
@@ -42,6 +51,7 @@ function isBuiltInSecret(name: string): boolean {
   const whole = words.join('');
   // The whole name run together is for names like `p_w_d`; `sid` counts only as the whole name.
   if (listed(SECRET_WORDS, whole) || whole === 'sid') return true;
+  if (words.length === 1 && ONE_WORD_ENDINGS.some((end) => whole.endsWith(end) || whole.endsWith(`${end}s`))) return true;
   if (DESCRIBING.has(words[words.length - 1] ?? '')) return false;
   return words.some((word, i) => listed(SECRET_WORDS, word) || listed(SECRET_PAIRS, `${word} ${words[i + 1]}`));
 }

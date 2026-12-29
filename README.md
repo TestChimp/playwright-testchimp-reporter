@@ -155,6 +155,7 @@ Secrets are masked in your own test process, before anything is attached or uplo
   - or two words in a row are `api key`, `private key`, `access key`, `secret key`, `session id`, `card number` or `client secret`: `x-api-key`, `apiKeyValue`;
   - any of those with a trailing `s` counts too: `tokens`, `cookies`, `passwords`, `apiKeys`;
   - or the whole name is `sid`;
+  - or the name is one word with no separators that ends in `password`, `passwd`, `passcode`, `passphrase`, `token`, `secret`, `cookie`, `apikey`, `secretkey`, `privatekey`, `accesskey`, `authorization`, `credential`, `signature`, `sessionid` or `sessid`, with or without an `s`: `confirmpassword`, `csrfmiddlewaretoken`, `JSESSIONID`. The short words (`pin`, `otp`, `cvv`, `cvc`, `jwt`, `sid`) do not count this way, so `spin` and `topt` are kept;
   - unless the last word only describes it: `policy`, `rules`, `length`, `strength`, `hint`, `type`, `count`, `changed`, `at`, `expires`, `expiry`, `ttl`, `lifetime`, `required`, `enabled`, `reset`, `consent`, `format` or `kind`. A link often carries a token, so `passwordResetUrl` and `tokenUrl` are masked.
   - In `user[password]` or `password[confirmation]` each bracketed part is read as a level of nesting.
 - **By value**, under any name: a JWT, or a value starting with `Bearer `.

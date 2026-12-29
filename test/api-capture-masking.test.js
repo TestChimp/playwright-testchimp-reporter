@@ -105,9 +105,16 @@ const MASKED = [
   // Plurals.
   'passwords', 'passwords[0]', 'tokens', 'secrets', 'cookies', 'credentials', 'apiKeys', 'api_keys', 'privateKeys',
   'cardNumbers', 'sessionIds', 'signatures', 'otps', 'pins', 'clientSecrets', 'refreshtokens',
+  // One word with no separators, ending in a secret word.
+  'newpassword', 'currentpassword', 'confirmpassword', 'userpassword', 'userpasswords', 'csrftoken', 'CSRFTOKEN',
+  'csrfmiddlewaretoken', 'sessiontoken', 'authtoken', 'secretkey', 'accesskey', 'apisecret', 'xapikey', 'apikeys',
+  'mypasswd', 'userpasscode', 'walletpassphrase', 'sessioncookie', 'appprivatekey', 'awssecretkey',
+  'proxyauthorization', 'awscredential', 'hubsignature', 'usersessionid', 'JSESSIONID', 'PHPSESSID',
   'passwordResetUrl', 'tokenUrl', 'token_endpoint', 'secretEndpoint',
 ];
 const KEPT = [
+  'topt', 'tokenizer', 'passwordpolicy', 'tokenexpiresat', 'primarykey', 'publickey', 'turkey', 'hotpin', 'mycvv',
+  'secretaries',
   'keys', 'ids', 'numbers', 'sessions', 'tokenTypes_count', 'passwordsCount', 'secretsEnabled', 'status', 'access',
   'tokenType', 'tokenCount', 'passwordless', 'passwordPolicy', 'pinned', 'secretary', 'keyboard', 'monkey',
   'cookieConsent', 'key', 'primaryKey', 'publicKey', 'session', 'id', 'userId', 'cardHolder', 'number', 'code',

@@ -25,6 +25,8 @@ export function cleanHtml(rawHtml: string, maxLength = 50000): string {
     'aria-hidden',
     'value',
     'tabindex',
+    'colspan',
+    'rowspan',
   ]);
 
   function isElementVisible($el: cheerio.Cheerio<Element>): boolean {
@@ -84,7 +86,9 @@ export function cleanHtml(rawHtml: string, maxLength = 50000): string {
       $el.removeAttr('src');
     }
 
-    if (!$el.attr('data-synthetic-id') && !$el.text().trim() && !isInteractable(el)) {
+    // Empty table cells stay: dropping one shifts the cells after it under the wrong headers.
+    const isTableCell = tag === 'td' || tag === 'th';
+    if (!isTableCell && !$el.attr('data-synthetic-id') && !$el.text().trim() && !isInteractable(el)) {
       $el.remove();
     }
   });
